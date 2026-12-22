@@ -1,0 +1,203 @@
+# DentoSense guide
+
+1. [How it works (the big picture)](#1-how-it-works)
+2. [Installing at the clinic](#2-installing-at-the-clinic)
+3. [First start and adding staff](#3-first-start-and-adding-staff)
+4. [Daily workflow](#4-daily-workflow)
+5. [Roles and permissions](#5-roles-and-permissions)
+6. [Backups and moving to a new computer](#6-backups-and-moving-to-a-new-computer)
+7. [Troubleshooting](#7-troubleshooting)
+8. [For developers: how it is built](#8-for-developers-how-it-is-built)
+
+---
+
+## 1. How it works
+
+```
+              Clinic Wi-Fi router / network switch (no internet needed)
+           ┌───────────────┬───────────────┬───────────────┐
+   ┌───────┴──────┐  ┌─────┴──────┐  ┌─────┴──────┐  ┌─────┴──────┐
+   │ SERVER laptop│  │ Reception  │  │ Dentist's  │  │ Tablet /   │
+   │ runs         │  │ laptop     │  │ laptop     │  │ phone for  │
+   │ DentoSense + │  │ (browser)  │  │ (browser)  │  │ photos     │
+   │ stores ALL   │  │            │  │            │  │ (browser)  │
+   │ the data     │  │            │  │            │  │            │
+   └──────────────┘  └────────────┘  └────────────┘  └────────────┘
+```
+
+- **One** computer is the **server**. It runs DentoSense and keeps the database and every photo in its `data` folder. Pick a computer that stays at the clinic and is switched on during opening hours, such as the reception desktop.
+- **Every other device** only needs a web browser. Staff open `http://<server-address>:3000` and log in with their own account. Nothing is installed on those devices and nothing is stored on them.
+- **Online or offline**: the system never uses the internet. It only needs the devices to be connected to the same router or switch, which works even when the internet connection is down.
+- **Live updates**: every open screen keeps a connection to the server. When the secretary checks a patient in, the dentist's queue updates within about a second, and a small notification shows who did what.
+- If the server computer is switched off, the other devices show a red **"Lost connection"** banner and reconnect automatically when it comes back.
+
+> Why one central server instead of a separate copy on each laptop? With separate copies, two people could edit the same patient while apart, and someone would have to merge the changes. Patient records cannot afford that risk. With a single server, there is always exactly one up-to-date record.
+
+---
+
+## 2. Installing at the clinic
+
+### Step A: build the package (once, on your own computer)
+
+Your computer has Node.js. The clinic computers do not need it, because the build copies `node.exe` (a single file) into the package.
+
+```powershell
+cd C:\Users\ADMIN\dentosense
+powershell -ExecutionPolicy Bypass -File tools\make-portable.ps1
+```
+
+This creates `dist\DentoSense\` (a folder ready to copy) and `dist\DentoSense.zip`. Copy either one to a USB stick.
+
+### Step B: set up the server computer
+
+1. Copy the `DentoSense` folder to the server computer, for example to `C:\DentoSense`. Avoid the Desktop or a OneDrive folder, because OneDrive syncing can lock the database file.
+2. Double-click **`Start DentoSense.bat`**. A black window opens showing the addresses, and the browser opens DentoSense. **Keep the black window open**, because closing it stops the system. You can minimise it.
+3. Double-click **`Allow-Network-Access.bat`** **once** and answer **Yes** to the Windows administrator prompt. This lets other devices through the Windows Firewall. When it asks whether to mark the network as *Private*, answer **Y** if you are connected to the clinic's own network.
+4. Optional: double-click **`Add-To-Startup.bat`**, so DentoSense starts by itself whenever the server computer is logged in.
+5. Recommended: in Windows **Settings → System → Power**, set *Sleep* to **Never** while plugged in. A sleeping server disconnects everyone.
+6. Recommended: in the router settings, give the server a **fixed IP address** (called a "DHCP reservation"). Otherwise the address (for example `192.168.1.11`) can change after a restart, and the bookmarks on the other devices stop working.
+
+### Step C: connect the other laptops, tablets and phones
+
+1. Connect them to the **same Wi-Fi or network** as the server.
+2. Open Chrome or Edge and type the address shown in the server's black window, for example `http://192.168.1.11:3000`. The address also appears in DentoSense under **Settings & network**, with a *Copy* button.
+3. Bookmark it, or drag the address from the address bar onto the desktop to make a shortcut.
+
+---
+
+## 3. First start and adding staff
+
+1. The first time DentoSense opens, it asks you to create the **administrator** account (for example, the clinic owner).
+2. Go to **Staff & roles → Add staff member** and create an account for each person, with their role and a temporary password.
+3. Each person logs in on any device and changes their password under **Settings & network → My password**.
+4. To change the clinic name shown in the app, edit `"clinicName"` in `config.json` and restart DentoSense.
+
+Every person should have their own account. The activity log records who did what, which only means something if people do not share logins.
+
+---
+
+## 4. Daily workflow
+
+| Who | What they do |
+|---|---|
+| **Secretary** | The **Today** screen is the home page: a search box, the buttons **Check in a patient** and **+ New patient**, and the queue. A new patient: **+ New patient** → name (plus phone, allergies, etc. if known; the rest is under *More details*) → **Check in now** stays ticked → **Register patient**. A returning patient: **Check in a patient** and pick them. Either way the patient appears in *Waiting* on every screen. Click the patient's card to open the **visit screen** and enter the **amount paid** there (amount, how they paid, receipt no.). The screen shows the **total cost**, what has been **paid** and the **balance remaining**; patients may pay in parts, on this visit or later. The secretary cannot enter or change the cost itself. |
+| **Dentist** | Clicks the patient's card in the queue → **Call to the chair** → writes the **Doctor's notes** (complaint, teeth, diagnosis, treatment, next steps) → enters the **treatment cost** under *Bill & payment* (e.g. *Root canal 36 – 15,000*) → adds photos/X-rays if needed → **Finish visit**. The small button on each queue card does the next step without opening the visit. **Allergies and medical conditions** are shown in a red box at the top of the visit screen and the patient file, and as red tags on queue cards and lists. |
+| **Patient file** | Has three tabs. **Visits**: everything that happened, newest first. Each visit shows its notes, payment and photos together, with any upcoming appointments on top and **Total cost / Paid / Balance remaining** above the list (a red *Balance due* tag also shows in the header). Use **+ Past visit** for an old visit, **+ Cost** (dentist/admin) for a cost not tied to one visit, such as a full braces treatment, and **+ Payment** for a part payment made later. **Details**: the doctor's general notes about the patient, then their contact, medical and insurance details. **Edit details** and **Delete patient** (admin only) are here. **Images**: every photo and X-ray. |
+| **Anyone allowed** | Taking pictures: on the visit screen, or patient file → **Images** → **📷 Take photo**. On a tablet or phone this opens the camera directly. On a laptop, **Choose files…** or drag-and-drop works for X-ray software exports, intraoral camera pictures or scanned forms. **Printing**: open an image and click **🖨 Print** (or **🖨 Print all** for the whole set), or on the patient's **Images** tab click **🖨 Print all** (pick a type first, e.g. *X-ray*, to print only those). Each image prints on its own page with the clinic, patient name, file number, type, caption and date. Choose a printer or *Save as PDF* in the print window. |
+| **Admin** | **Digitising old paper files**: main menu → **🗂 Old records** (just below Patients). Under *Whose record is it?* search for a registered patient, or, if the person is not registered, type the name written on the paper (you can link it to a patient later with **Edit details**). Choose the *Document type* (old patient card, treatment record, photo of an old X-ray film…), the *Date of the original record* and a description, then photograph each page (**📷 Photograph a page** on a phone/tablet) or select all the scanned pages at once with **Choose files…**. Pages are numbered and kept in order ("page 1 of 3"). The archive is grouped by patient and can be searched by name, file number or description. A patient who has old records gets a **🗂 Old records** button on their page. |
+| **Payments page** | Shows everything received today (or yesterday, this month, any dates) with totals per payment option, which is handy for cashing up at the end of the day. Payments themselves are entered on the visit. Below it, **Balances still owed** lists every patient who still owes money, largest first, with their phone number. |
+| **Appointments** | Day-by-day list. **Book appointment** from the patient file or this page. **Edit** an appointment to change its time, mark it *Cancelled* / *No-show*, or delete it. |
+| **Admin** (payments) | Main menu → **Payments** → **Payment options**: add options (e.g. *M-Pesa*, *NHIF*), rename, reorder (↑ ↓), hide or delete them, and set the currency shown before amounts. An option that has been used can't be deleted, only hidden, so past payments keep their meaning. Only the admin can **Correct** or delete a recorded payment, and every change is written to the activity log. |
+| **Admin** | Manages staff, sees the **Activity log** (every login and change), creates backups, and is the only one who can delete patients. |
+
+Images are grouped by date and can be filtered by type. Click one to view it full-screen: click the image to zoom, use the ← → keys to move between images, and download it from there.
+
+---
+
+## 5. Roles and permissions
+
+| Can… | Admin | Dentist | Secretary | Assistant |
+|---|:-:|:-:|:-:|:-:|
+| View patients | ✓ | ✓ | ✓ | ✓ |
+| Register / edit patient details | ✓ | ✓ | ✓ | |
+| Read clinical visit notes | ✓ | ✓ | | ✓ |
+| Write visit notes | ✓ | ✓ | | |
+| Read doctor's notes | ✓ | ✓ | | ✓ |
+| Write doctor's notes (edit/delete only your own; admin can edit any) | ✓ | ✓ | | |
+| Upload photos / X-rays | ✓ | ✓ | ✓ | ✓ |
+| Delete photos / X-rays | ✓ | ✓ | | |
+| View old paper records | ✓ | ✓ | | ✓ |
+| Upload / edit / delete old paper records | ✓ | | | |
+| Book appointments, move the queue | ✓ | ✓ | ✓ | |
+| View payments | ✓ | ✓ | ✓ | |
+| Set / correct a treatment cost | ✓ | ✓ | | |
+| Record an amount paid (full or part payment) | ✓ | | ✓ | |
+| Correct / delete a payment, edit payment options & currency | ✓ | | | |
+| Delete patients, visit notes | ✓ | | | |
+| Manage staff accounts | ✓ | | | |
+| Activity log, backups | ✓ | | | |
+
+The **server** enforces these permissions, not just the screen. Even if someone tampered with their browser, the server would still refuse the action. To change what a role can do, edit the `ROLES` list near the top of `server.js`.
+
+When an admin changes someone's role, resets their password or deactivates them, that person is logged out on every device immediately.
+
+---
+
+## 6. Backups and moving to a new computer
+
+All the data is in the server's **`data` folder**:
+
+```
+data\dentosense.db        ← all records
+data\uploads\<patient>\   ← all photos and X-rays
+data\backups\daily\       ← automatic copy of the database, once a day (last 30 kept)
+data\backups\full\        ← "Create full backup now" (database + all images)
+```
+
+- **Every week**: as admin, go to **Settings & network → Create full backup now**, then copy the newest `data\backups\full\full-…` folder to a USB drive or external disk **that is kept away from the clinic**. A backup sitting on the same laptop does not help if that laptop is stolen or dies.
+- To write backups straight to an external drive, set `"backupDir": "E:\\DentoSenseBackups"` in `config.json`.
+- **Moving to a new server computer**: stop DentoSense on the old one (close the black window), copy the whole DentoSense folder (including `data`) to the new one, then run `Start DentoSense.bat` and `Allow-Network-Access.bat` there.
+- **Restoring a backup**: stop DentoSense, rename `data` to `data-old`, create a new `data` folder, copy `dentosense.db` and the `uploads` folder from the backup into it, then start DentoSense.
+
+**Privacy**: this is medical data. Turn on BitLocker drive encryption on the server (Windows Pro: *Settings → Privacy & security → Device encryption / BitLocker*), give it a Windows password, and do not share the Wi-Fi password with patients. Use a separate guest network for them if possible.
+
+---
+
+## 7. Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Other devices can't open the address | 1) Is the black window open on the server? 2) Run `Allow-Network-Access.bat` on the server. 3) Are both devices on the same network? 4) Did the server's IP address change? Check its black window. |
+| Black window says "Node.js was not found" | Use the package built by `tools\make-portable.ps1`; it contains `runtime\node.exe`. |
+| Black window says "already running" | DentoSense is already open, maybe minimised. It just opens the browser. |
+| Red "Lost connection" banner | The server computer is asleep, off, or the black window was closed. It reconnects by itself once the server is back. |
+| Forgot a password | The admin resets it under **Staff & roles → Edit**. |
+| Admin forgot their own password | Ask another admin. If there is none, contact the developer, who can reset it in the database. Tip: create two admin accounts. |
+| Need a different port than 3000 | Change `"port"` in `config.json`, and change `localport=3000` in `Allow-Network-Access.bat` to match. |
+| Photo button doesn't open the camera on a laptop | That is expected, because laptop browsers open a file picker. Use a tablet or phone for photos, or save the picture from the camera app and use **Choose files…**. |
+
+---
+
+## 8. For developers: how it is built
+
+**Design goals**: no installation, no internet, no third-party packages to break, data on the clinic's own disk.
+
+| Piece | Choice | Why |
+|---|---|---|
+| Server | `server.js`, plain Node.js `http` module | One file, no dependencies, so nothing needs `npm install` |
+| Database | SQLite through Node's **built-in** `node:sqlite` (Node 22.13+) | A single file on disk, reliable, needs no database server. WAL mode allows simultaneous readers. |
+| Images | Saved as plain files in `data/uploads/<patientId>/` | Easy to back up and open outside the app; the database stores only the details about each file |
+| Frontend | `public/` — vanilla HTML/CSS/JS single-page app | No build step; any modern browser works, including tablets |
+| Live updates | **Server-Sent Events** (`/api/events`) | Each change calls `broadcast()`; browsers re-fetch the screen they are on. Built into browsers, and reconnects automatically. |
+| Auth | Per-user accounts, scrypt-hashed passwords, random session token in an HttpOnly + SameSite=Strict cookie | Standard and safe; sessions last 12 h (`sessionHours`) |
+| Permissions | `ROLES` map in `server.js`; every API route declares the permission it needs | Enforced on the server |
+| Safety | Custom `X-DS` header required on every change (blocks cross-site request forgery), strict Content-Security-Policy, all output HTML-escaped, upload type allow-list (no SVG/HTML), login throttling, path-traversal checks | |
+| Audit | `audit_log` table written on every login/change; *Activity log* page | Accountability for medical records |
+| Packaging | `tools/make-portable.ps1` copies `node.exe` into `runtime/`; `Start DentoSense.bat` prefers it | Copy the folder and it runs |
+
+**Files**
+
+```
+server.js                 API, database schema, permissions, live updates, backups
+public/index.html         page shell
+public/app.js             all screens (dashboard, patients, portal, appointments, staff, log, settings)
+public/styles.css         look & feel
+config.json               clinic name, port, data/backup folders
+Start DentoSense.bat      launcher (uses runtime\node.exe if present)
+Allow-Network-Access.bat  opens the firewall for the LAN (once, as admin)
+Add-To-Startup.bat        auto-start on login
+tools/make-portable.ps1   builds dist\DentoSense + zip with Node bundled
+tests/smoke.js            end-to-end test of the whole workflow and permissions
+```
+
+**Data model**: `users`, `sessions`, `patients`, `visits`, `doctor_notes`, `images` (clinical photos, in `data/uploads/<patientId>/`), `charges` (treatment costs) + `payments` + `payment_methods` + `settings` (balance = costs − payments) (amounts stored as whole cents so totals never round wrongly), `old_records` (old paper records archive, files in `data/uploads/records/`; `patient_id` is empty until a record is linked to a registered patient), `appointments`, `audit_log`. Deleting a patient cascades to their visits, images, old records and appointments, and removes their files.
+
+**Running and testing**
+
+```powershell
+node server.js          # http://localhost:3000
+node tests/smoke.js     # starts a throwaway server and checks setup, roles, registration,
+                        # check-in, uploads, permissions, live events, deactivation, backups, deletion
+```
+
+**Ideas for later**: printed receipts, a dental chart (odontogram) on the visit note, SMS appointment reminders (would need internet), patient-facing login so patients can see their own images, DICOM X-ray viewer, HTTPS on the LAN.

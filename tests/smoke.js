@@ -1,0 +1,331 @@
+'use strict';
+// End-to-end smoke test: starts a real server on a temporary data folder and walks the clinic workflow.
+//   node tests/smoke.js
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const assert = require('node:assert/strict');
+
+const PORT = 3999;
+const BASE = `http://127.0.0.1:${PORT}`;
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dentosense-test-'));
+
+function client() {
+  let cookie = '';
+  return async function call(method, url, body, headers = {}) {
+    const h = { 'X-DS': '1', ...headers };
+    if (cookie) h.Cookie = cookie;
+    let payload = body;
+    if (body !== undefined && !Buffer.isBuffer(body)) { h['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+    const res = await fetch(BASE + url, { method, headers: h, body: payload });
+    const sc = res.headers.get('set-cookie');
+    if (sc) cookie = sc.split(';')[0];
+    const ct = res.headers.get('content-type') || '';
+    const data = ct.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer());
+    return { status: res.status, data, headers: res.headers, cookie: () => cookie };
+  };
+}
+
+async function main() {
+  const srv = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: { ...process.env, PORT: String(PORT), DENTOSENSE_DATA: dataDir, NO_BROWSER: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log = '';
+  srv.stdout.on('data', (d) => { log += d; });
+  srv.stderr.on('data', (d) => { log += d; });
+  try {
+    for (let i = 0; i < 50 && !log.includes('is running'); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(log.includes('is running'), `server did not start:\n${log}`);
+
+    const admin = client(); const sec = client(); const dent = client(); const anon = client();
+    let r = await anon('GET', '/api/setup');
+    assert.equal(r.data.needsSetup, true);
+    r = await anon('GET', '/api/patients');
+    assert.equal(r.status, 401, 'patients require login');
+    r = await anon('POST', '/api/login', { username: 'x', password: 'y' }, { 'X-DS': '' });
+    assert.equal(r.status, 403, 'mutations without X-DS header are rejected');
+
+    r = await admin('POST', '/api/setup', { full_name: 'Dr Admin', username: 'admin', password: 'secret1' });
+    assert.equal(r.status, 200, JSON.stringify(r.data)); assert.equal(r.data.user.role, 'admin');
+    r = await anon('POST', '/api/setup', { full_name: 'Evil', username: 'evil', password: 'secret1' });
+    assert.equal(r.status, 409, 'setup only once');
+
+    for (const [u, role] of [['amina', 'secretary'], ['drjoe', 'dentist']]) {
+      r = await admin('POST', '/api/users', { full_name: u, username: u, password: 'pass123', role });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+    }
+    r = await sec('POST', '/api/login', { username: 'amina', password: 'wrong' });
+    assert.equal(r.status, 401);
+    assert.equal((await sec('POST', '/api/login', { username: 'AMINA', password: 'pass123' })).status, 200);
+    assert.equal((await dent('POST', '/api/login', { username: 'drjoe', password: 'pass123' })).status, 200);
+
+    // Dentist listens for live updates
+    const events = [];
+    const ac = new AbortController();
+    const dentCookie = (await dent('GET', '/api/me')).cookie();
+    const es = await fetch(`${BASE}/api/events`, { headers: { Cookie: dentCookie }, signal: ac.signal });
+    const reader = es.body.getReader();
+    (async () => {
+      const dec = new TextDecoder(); let buf = '';
+      try {
+        for (;;) {
+          const { value, done } = await reader.read(); if (done) break;
+          buf += dec.decode(value);
+          let i; while ((i = buf.indexOf('\n\n')) >= 0) {
+            const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+            const line = chunk.split('\n').find((l) => l.startsWith('data: '));
+            if (line) events.push(JSON.parse(line.slice(6)));
+          }
+        }
+      } catch { }
+    })();
+
+    // Secretary registers a patient and checks them in
+    r = await sec('POST', '/api/patients', { first_name: 'Jane', last_name: 'Doe', phone: '0712 345 678', allergies: 'Penicillin', dob: '1990-05-01', check_in: true, check_in_reason: 'Toothache' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const pid = r.data.id;
+    assert.equal(r.data.file_no, 'DS-00001');
+    r = await sec('POST', '/api/patients', { first_name: '', last_name: 'X' });
+    assert.equal(r.status, 400, 'first name required');
+
+    r = await dent('GET', '/api/appointments');
+    assert.equal(r.data.length, 1); assert.equal(r.data[0].status, 'waiting');
+    const apptId = r.data[0].id;
+
+    r = await dent('GET', '/api/patients?q=0712');
+    assert.equal(r.data.length, 1, 'search by phone');
+    r = await dent('GET', '/api/patients?q=doe jane');
+    assert.equal(r.data.length, 1, 'search by "last first"');
+
+    // Permissions: secretary cannot read or write clinical notes, cannot manage users or delete
+    assert.equal((await sec('GET', `/api/patients/${pid}/visits`)).status, 403);
+    assert.equal((await sec('POST', `/api/patients/${pid}/visits`, { visit_date: '2026-01-01' })).status, 403);
+    assert.equal((await sec('GET', '/api/users')).status, 403);
+    assert.equal((await sec('DELETE', `/api/patients/${pid}`)).status, 403);
+    assert.equal((await dent('GET', '/api/audit')).status, 403);
+
+    // Dentist moves patient to chair, writes a note
+    assert.equal((await dent('PUT', `/api/appointments/${apptId}`, { status: 'in_chair' })).status, 200);
+    r = await dent('POST', `/api/patients/${pid}/visits`, { visit_date: '2026-12-10', complaint: 'Pain lower left', diagnosis: 'Caries 36', treatment: 'Composite filling', teeth: '36' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    // Doctor's notes: dentist writes, secretary can't see, only the author (or admin) may edit
+    r = await dent('POST', `/api/patients/${pid}/notes`, { body: 'Anxious patient, prefers mornings.', pinned: true });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const noteId = r.data.id;
+    assert.equal((await sec('GET', `/api/patients/${pid}/notes`)).status, 403);
+    assert.equal((await sec('POST', `/api/patients/${pid}/notes`, { body: 'x' })).status, 403);
+    assert.equal((await dent('POST', `/api/patients/${pid}/notes`, { body: '   ' })).status, 400, 'empty note rejected');
+    r = await dent('PUT', `/api/notes/${noteId}`, { body: 'Anxious patient, prefers morning appointments.' });
+    assert.equal(r.status, 200); assert.notEqual(r.data.updated_at, r.data.created_at, 'edit is marked');
+    r = await admin('POST', `/api/patients/${pid}/notes`, { body: 'Admin note' });
+    assert.equal((await dent('PUT', `/api/notes/${r.data.id}`, { body: 'hijack' })).status, 403, 'not the author');
+    assert.equal((await dent('DELETE', `/api/notes/${r.data.id}`)).status, 403);
+    assert.equal((await admin('PUT', `/api/notes/${noteId}`, { pinned: false })).status, 200, 'admin may edit any note');
+    r = await dent('GET', `/api/patients/${pid}/notes`);
+    assert.equal(r.data.length, 2);
+    assert.equal(r.data[0].author_name, 'Dr Admin', 'unpinned notes sort newest first');
+    assert.equal(r.data.find((n) => n.id === noteId).author_name, 'drjoe');
+    assert.equal((await admin('DELETE', `/api/notes/${r.data[0].id}`)).status, 200);
+
+    // Assistant/secretary uploads a photo (raw body upload)
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    r = await sec('POST', `/api/patients/${pid}/images`, png, { 'Content-Type': 'image/png', 'X-Filename': encodeURIComponent('photo 1.png'), 'X-Category': encodeURIComponent('Intraoral photo'), 'X-Tooth': '36' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const imgId = r.data.id;
+    r = await sec('POST', `/api/patients/${pid}/images`, Buffer.from('<svg/>'), { 'Content-Type': 'image/svg+xml' });
+    assert.equal(r.status, 415, 'svg rejected');
+    r = await dent('GET', `/api/images/${imgId}/file`);
+    assert.equal(r.status, 200); assert.ok(Buffer.compare(r.data, png) === 0, 'image round-trips');
+    assert.equal((await sec('DELETE', `/api/images/${imgId}`)).status, 403, 'secretary cannot delete images');
+
+    // Old records archive: only admin uploads; dentist may view; secretary may not see it at all.
+    // A record is linked to a registered patient, or carries just the name written on it.
+    const recHdr = { 'Content-Type': 'image/png', 'X-Category': encodeURIComponent('Old patient card'), 'X-Record-Date': '2017-03-14', 'X-Patient-Id': String(pid) };
+    assert.equal((await dent('POST', '/api/records', png, recHdr)).status, 403, 'dentist cannot upload old records');
+    assert.equal((await sec('POST', '/api/records', png, recHdr)).status, 403, 'secretary cannot upload old records');
+    assert.equal((await admin('POST', '/api/records', png, { ...recHdr, 'X-Record-Date': '14/03/2017' })).status, 400, 'bad date rejected');
+    assert.equal((await admin('POST', '/api/records', png, { 'Content-Type': 'image/png' })).status, 400, 'needs a patient or a name');
+    assert.equal((await admin('POST', '/api/records', png, { ...recHdr, 'X-Patient-Id': '99999' })).status, 404, 'unknown patient');
+    const page1 = (await admin('POST', '/api/records', png, { ...recHdr, 'X-Caption': 'page 1 of 2' })).data;
+    const page2 = (await admin('POST', '/api/records', png, { ...recHdr, 'X-Caption': 'page 2 of 2' })).data;
+    assert.equal(page1.patient_id, pid); assert.equal(page1.record_date, '2017-03-14');
+    await admin('POST', '/api/records', png, { 'Content-Type': 'image/png', 'X-Category': encodeURIComponent('Consent form'), 'X-Patient-Id': String(pid) });
+    const loose = (await admin('POST', '/api/records', png, { 'Content-Type': 'image/png', 'X-Patient-Name': encodeURIComponent('Wanjiku Njeri') })).data;
+    assert.equal(loose.patient_id, null); assert.equal(loose.patient_name, 'Wanjiku Njeri');
+
+    r = await dent('GET', `/api/records?patient_id=${pid}`);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.slice(0, 2).map((x) => x.id), [page1.id, page2.id], 'pages in order, dated first');
+    assert.equal(r.data[2].record_date, null, 'undated record last');
+    assert.equal((await dent('GET', '/api/records?unlinked=1')).data.length, 1, 'filter: not linked');
+    assert.equal((await dent('GET', '/api/records?q=wanjiku')).data.length, 1, 'search by name on record');
+    assert.equal((await dent('GET', '/api/records?q=DS-00001')).data.length, 3, 'search by file number');
+    assert.equal((await dent('GET', `/api/records/${page1.id}/file`)).status, 200, 'dentist can view a record page');
+    assert.equal((await sec('GET', '/api/records')).status, 403);
+    assert.equal((await sec('GET', `/api/records/${page1.id}/file`)).status, 403, 'secretary cannot open a record file directly');
+    assert.equal((await dent('PUT', `/api/records/${page1.id}`, { caption: 'x', patient_id: pid })).status, 403, 'dentist cannot edit records');
+    assert.equal((await dent('DELETE', `/api/records/${page1.id}`)).status, 403, 'dentist cannot delete records');
+    r = await admin('PUT', `/api/records/${page1.id}`, { patient_id: pid, category: 'Treatment record', record_date: '2016-01-02', caption: 'Card' });
+    assert.equal(r.status, 200); assert.equal(r.data.record_date, '2016-01-02');
+    r = await admin('PUT', `/api/records/${loose.id}`, { patient_id: pid, category: 'Other' });   // link the loose record later
+    assert.equal(r.data.patient_id, pid); assert.equal(r.data.patient_name, null);
+    assert.equal((await admin('DELETE', `/api/records/${page2.id}`)).status, 200);
+    r = await dent('GET', `/api/patients/${pid}/images`);
+    assert.equal(r.data.length, 1, 'records do not appear among clinical images');
+
+    // Payments: secretary records, dentist views, only admin corrects/deletes or edits the options
+    let ps = (await sec('GET', '/api/payment-settings')).data;
+    assert.deepEqual(ps.methods.map((m) => m.name).slice(0, 2), ['Cash', 'Mobile money'], 'default options');
+    const cash = ps.methods.find((m) => m.name === 'Cash').id;
+    const pay = { patient_id: pid, amount: '1,500.50', method_id: cash, paid_on: '2026-12-10', description: 'Filling 36', reference: 'R-001' };
+    r = await sec('POST', '/api/payments', pay);
+    assert.equal(r.status, 200, JSON.stringify(r.data)); assert.equal(r.data.amount_cents, 150050, 'amount stored exactly in cents');
+    const payId = r.data.id;
+    assert.equal((await sec('POST', '/api/payments', { ...pay, amount: '-5' })).status, 400, 'negative amount rejected');
+    assert.equal((await sec('POST', '/api/payments', { ...pay, amount: 'abc' })).status, 400);
+    assert.equal((await sec('POST', '/api/payments', { ...pay, method_id: null })).status, 400, 'option required');
+    assert.equal((await dent('POST', '/api/payments', pay)).status, 403, 'dentist cannot record payments');
+    assert.equal((await dent('GET', `/api/payments?patient_id=${pid}`)).status, 200, 'dentist can view payments');
+    assert.equal((await sec('PUT', `/api/payments/${payId}`, pay)).status, 403, 'secretary cannot correct a payment');
+    assert.equal((await sec('DELETE', `/api/payments/${payId}`)).status, 403);
+    assert.equal((await sec('POST', '/api/payment-methods', { name: 'X' })).status, 403, 'secretary cannot edit options');
+
+    r = await admin('POST', '/api/payment-methods', { name: 'M-Pesa' });
+    assert.equal(r.status, 200); const mpesa = r.data.id;
+    assert.equal((await admin('POST', '/api/payment-methods', { name: 'm-pesa' })).status, 409, 'duplicate option rejected');
+    await sec('POST', '/api/payments', { ...pay, amount: '500', method_id: mpesa });
+    r = await sec('GET', '/api/payments?from=2026-12-01&to=2026-12-31');
+    assert.equal(r.data.total_cents, 200050, 'day/month total');
+    assert.deepEqual(r.data.by_method.map((m) => [m.name, m.cents]), [['Cash', 150050], ['M-Pesa', 50000]], 'totals per option');
+    assert.equal((await admin('PUT', '/api/payment-settings', { currency: 'KES' })).status, 200);
+    assert.equal((await sec('GET', '/api/payment-settings')).data.currency, 'KES');
+
+    assert.equal((await admin('PUT', `/api/payment-methods/${mpesa}`, { name: 'Mpesa' })).status, 200);
+    r = await sec('GET', `/api/payments?patient_id=${pid}`);
+    assert.ok(r.data.payments.some((y) => y.method_name === 'Mpesa'), 'rename applies to past payments');
+    assert.equal((await admin('DELETE', `/api/payment-methods/${mpesa}`)).status, 409, 'used option cannot be deleted');
+    assert.equal((await admin('PUT', `/api/payment-methods/${mpesa}`, { active: false })).status, 200, 'but can be hidden');
+    assert.equal((await sec('POST', '/api/payments', { ...pay, method_id: mpesa })).status, 400, 'hidden option not offered');
+    const unused = (await admin('POST', '/api/payment-methods', { name: 'Voucher' })).data.id;
+    assert.equal((await admin('DELETE', `/api/payment-methods/${unused}`)).status, 200, 'unused option can be deleted');
+
+    r = await admin('PUT', `/api/payments/${payId}`, { ...pay, amount: '1600' });
+    assert.equal(r.data.amount_cents, 160000, 'admin corrects a payment');
+    assert.equal((await admin('DELETE', `/api/payments/${payId}`)).status, 200);
+
+    // Walk-in visit screen: register + check in -> one visit holding notes, payment and photos
+    r = await sec('POST', '/api/patients', { first_name: 'Walk', last_name: 'In', check_in: true, check_in_reason: 'Broken tooth' });
+    const wpid = r.data.id; const wappt = r.data.checked_in_appointment_id;
+    assert.ok(wappt, 'registration returns the new visit to open');
+    r = await sec('GET', `/api/appointments/${wappt}/visit`);
+    assert.equal(r.status, 200); assert.equal(r.data.patient.id, wpid); assert.equal(r.data.visit, null); assert.equal(r.data.visit_exists, false);
+    assert.equal((await sec('PUT', `/api/appointments/${wappt}/visit`, { diagnosis: 'x' })).status, 403, 'secretary cannot write notes');
+    const cash2 = (await sec('GET', '/api/payment-settings')).data.methods.find((m) => m.name === 'Cash').id;
+    r = await sec('POST', '/api/payments', { patient_id: wpid, appointment_id: wappt, amount: '2000', method_id: cash2, paid_on: '2026-12-14' });
+    assert.equal(r.status, 200); assert.ok(r.data.visit_id, 'payment linked to the visit');
+    assert.equal((await sec('POST', '/api/payments', { patient_id: pid, appointment_id: wappt, amount: '1', method_id: cash2, paid_on: '2026-12-14' })).status, 400, 'visit of another patient');
+    r = await sec('GET', `/api/appointments/${wappt}/visit`);
+    assert.equal(r.data.visit_exists, true); assert.equal(r.data.visit, null, 'secretary still cannot read the notes');
+    assert.equal(r.data.payments.length, 1, 'secretary sees the visit payment');
+    r = await dent('PUT', `/api/appointments/${wappt}/visit`, { diagnosis: 'Fractured 11', treatment: 'Composite build-up', teeth: '11' });
+    assert.equal(r.status, 200); assert.equal(r.data.appointment_id, wappt);
+    r = await dent('POST', `/api/patients/${wpid}/images`, png, { 'Content-Type': 'image/png', 'X-Appointment-Id': String(wappt) });
+    assert.ok(r.data.visit_id, 'photo linked to the visit');
+    r = await dent('GET', `/api/patients/${wpid}/visits`);
+    assert.equal(r.data.length, 1, 'one visit, not several records');
+    assert.equal(r.data[0].diagnosis, 'Fractured 11'); assert.equal(r.data[0].complaint, 'Broken tooth', 'reason carried into the notes');
+    assert.equal(r.data[0].payments.length, 1); assert.equal(r.data[0].images.length, 1);
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}`, { status: 'done' })).status, 200);
+
+    // Patient Visits tab: one timeline (upcoming bookings, visits with payment + photos, payments outside a visit)
+    await sec('POST', '/api/appointments', { patient_id: wpid, start_at: '2099-01-05T10:00', reason: 'Review' });
+    await sec('POST', '/api/payments', { patient_id: wpid, amount: '500', method_id: cash2, paid_on: '2026-12-14', description: 'Balance' });
+    r = await dent('GET', `/api/patients/${wpid}/timeline`);
+    assert.equal(r.status, 200);
+    assert.equal(r.data.upcoming.length, 1); assert.equal(r.data.upcoming[0].reason, 'Review');
+    const tv = r.data.entries.find((e) => e.visit);
+    assert.equal(tv.appointment.id, wappt); assert.equal(tv.visit.diagnosis, 'Fractured 11');
+    assert.equal(tv.visit.payments.length, 1); assert.equal(tv.visit.images.length, 1);
+    assert.ok(r.data.entries.some((e) => e.payment && e.payment.description === 'Balance'), 'payment outside a visit listed');
+    assert.equal(r.data.total_paid_cents, 250000);
+    r = await sec('GET', `/api/patients/${wpid}/timeline`);
+    const sv = r.data.entries.find((e) => e.visit);
+    assert.equal(sv.visit.diagnosis, undefined, 'secretary timeline hides clinical notes'); assert.equal(sv.visit.payments.length, 1);
+
+    // Treatment costs: only dentist/admin set them; payments in parts leave a balance
+    assert.equal((await sec('POST', '/api/charges', { patient_id: wpid, amount: '5000', description: 'Crown' })).status, 403, 'secretary cannot set costs');
+    r = await dent('POST', '/api/charges', { patient_id: wpid, appointment_id: wappt, amount: '4000', description: 'Composite build-up 11' });
+    assert.equal(r.status, 200); assert.equal(r.data.amount_cents, 400000); assert.ok(r.data.visit_id, 'cost linked to the visit');
+    const chId = r.data.id;
+    r = await admin('POST', '/api/charges', { patient_id: wpid, amount: '1000', description: 'Whitening plan' });
+    assert.equal(r.status, 200); assert.equal(r.data.visit_id, null);
+    assert.equal((await dent('POST', '/api/charges', { patient_id: wpid, amount: '1000' })).status, 400, 'cost needs a description');
+    r = await sec('GET', `/api/appointments/${wappt}/visit`);
+    assert.equal(r.data.charges.length, 1);
+    assert.deepEqual(r.data.account, { charged_cents: 500000, paid_cents: 250000, balance_cents: 250000 }, 'balance = costs - payments');
+    r = await sec('GET', `/api/patients/${wpid}`);
+    assert.equal(r.data.account.balance_cents, 250000);
+    r = await sec('GET', '/api/balances');
+    assert.ok(r.data.some((b) => b.id === wpid && b.balance_cents === 250000), 'listed as owing');
+    assert.equal((await sec('PUT', `/api/charges/${chId}`, { amount: '1', description: 'x' })).status, 403);
+    r = await dent('PUT', `/api/charges/${chId}`, { amount: '3000', description: 'Composite build-up 11' });
+    assert.equal(r.data.amount_cents, 300000);
+    r = await dent('GET', `/api/patients/${wpid}/timeline`);
+    assert.equal(r.data.account.balance_cents, 150000);
+    assert.equal(r.data.entries.find((e) => e.visit).visit.charges.length, 1);
+    assert.ok(r.data.entries.some((e) => e.charge && e.charge.description === 'Whitening plan'), 'cost outside a visit listed');
+    await sec('POST', '/api/payments', { patient_id: wpid, amount: '1500', method_id: cash2, paid_on: '2026-12-14', description: 'Final part' });
+    r = await sec('GET', '/api/balances');
+    assert.ok(!r.data.some((b) => b.id === wpid), 'fully paid patients drop off the list');
+    assert.equal((await dent('DELETE', `/api/charges/${chId}`)).status, 200);
+    assert.equal((await admin('DELETE', `/api/patients/${wpid}`)).status, 200);
+
+    // Patient record shows everything
+    r = await dent('GET', `/api/patients/${pid}`);
+    assert.equal(r.data.image_count, 1); assert.equal(r.data.visit_count, 1); assert.equal(r.data.note_count, 1);
+    assert.equal(r.data.record_count, 3);
+    assert.equal(r.data.payment_count, 1);
+
+    // Live updates reached the dentist
+    await new Promise((res) => setTimeout(res, 300));
+    const types = events.map((e) => e.type);
+    assert.ok(types.includes('patient') && types.includes('appointment') && types.includes('image'), `events: ${types}`);
+    assert.ok(events.some((e) => e.by === 'amina' && /registered Jane Doe/.test(e.summary)));
+
+    // Admin deactivates secretary -> her session dies at once
+    const users = (await admin('GET', '/api/users')).data;
+    const aminaId = users.find((u) => u.username === 'amina').id;
+    assert.equal((await admin('PUT', `/api/users/${aminaId}`, { active: false })).status, 200);
+    assert.equal((await sec('GET', '/api/me')).status, 401);
+    const adminId = users.find((u) => u.username === 'admin').id;
+    assert.equal((await admin('PUT', `/api/users/${adminId}`, { role: 'dentist' })).status, 400, 'last admin protected');
+
+    // Audit + backups + deletion
+    r = await admin('GET', '/api/audit');
+    assert.ok(r.data.length >= 8);
+    r = await admin('POST', '/api/backups');
+    assert.equal(r.status, 200); assert.ok(fs.existsSync(path.join(r.data.path, 'dentosense.db')));
+    r = await admin('GET', '/api/backups/download');
+    assert.equal(r.status, 200); assert.equal(r.data.subarray(0, 15).toString(), 'SQLite format 3');
+    assert.equal((await admin('DELETE', `/api/patients/${pid}`)).status, 200);
+    assert.equal((await admin('GET', `/api/patients/${pid}`)).status, 404);
+    assert.ok(!fs.existsSync(path.join(dataDir, 'uploads', String(pid))), 'patient images removed from disk');
+    assert.equal(fs.readdirSync(path.join(dataDir, 'uploads', 'records')).length, 0, 'their old record files removed too');
+
+    // Static files and path traversal
+    r = await anon('GET', '/');
+    assert.equal(r.status, 200);
+    r = await anon('GET', '/..%2fserver.js');
+    assert.equal(r.status, 404);
+
+    ac.abort();
+    console.log('All smoke tests passed.');
+  } finally {
+    srv.kill();
+    await new Promise((r) => setTimeout(r, 300));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+main().catch((e) => { console.error(e); process.exit(1); });

@@ -1,0 +1,9 @@
+{
+  "clinicName": "DentoSense Dental Clinic",
+  "port": 3000,
+  "dataDir": "data",
+  "backupDir": "",
+  "openBrowserOnStart": true,
+  "sessionHours": 12,
+  "dailyBackupsToKeep": 30
+}

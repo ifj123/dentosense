@@ -1,0 +1,1727 @@
+'use strict';
+/* DentoSense browser app. Plain JavaScript, no build step. Talks to server.js over /api. */
+(() => {
+  // ------------------------------------------------------------------ helpers
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+  const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
+  const pad = (n) => String(n).padStart(2, '0');
+  const today = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const addDays = (s, n) => { const d = new Date(`${s}T12:00`); d.setDate(d.getDate() + n); return today(d); };
+  const app = document.getElementById('app');
+
+  const state = {
+    user: null, perms: [], clinicName: 'DentoSense', version: '',
+    es: null, connected: false, everConnected: false, view: {}, dirty: false, staff: null,
+    apptDate: today(),
+  };
+  const can = (p) => state.perms.includes('*') || state.perms.includes(p);
+
+  const ROLE_LABEL = { admin: 'Administrator', dentist: 'Dentist', secretary: 'Secretary', assistant: 'Assistant' };
+  const ROLE_INFO = {
+    admin: 'Everything: staff accounts, uploading old paper records, correcting payments & payment options, deleting records, activity log, backups.',
+    dentist: "Patients, clinical visit notes, doctor's notes, images (incl. deleting), view old records, set treatment costs, view payments, appointments.",
+    secretary: "Register/edit patients, appointments & check-in, upload images, record amounts paid (not treatment costs). No clinical notes, doctor's notes or old records.",
+    assistant: "View patients, visit notes, doctor's notes and old records, upload images, view appointments.",
+  };
+  const STATUS_LABEL = { scheduled: 'Scheduled', waiting: 'Waiting', in_chair: 'In chair', done: 'Done', cancelled: 'Cancelled', no_show: 'No-show' };
+  const IMAGE_CATEGORIES = ['Intraoral photo', 'Extraoral photo', 'X-ray (periapical)', 'X-ray (bitewing)', 'OPG / Panoramic', 'CBCT', 'Document / Form', 'Other'];
+  const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'application/pdf'];
+
+  function fmtDate(s) {
+    if (!s) return '—';
+    const d = s.length === 10 ? new Date(`${s}T00:00`) : new Date(s);
+    return isNaN(d) ? s : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+  function fmtDateTime(s) {
+    if (!s) return '—';
+    const d = new Date(s);
+    return isNaN(d) ? s : d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  const fmtAppt = (s) => `${fmtDate(s.slice(0, 10))} ${s.slice(11, 16)}`;
+  function age(dob) {
+    if (!dob) return null;
+    const b = new Date(`${dob}T00:00`); const n = new Date();
+    let a = n.getFullYear() - b.getFullYear();
+    if (n.getMonth() < b.getMonth() || (n.getMonth() === b.getMonth() && n.getDate() < b.getDate())) a--;
+    return a >= 0 ? a : null;
+  }
+  const fmtSize = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+  const fullName = (p) => `${p.first_name} ${p.last_name}`;
+  const initials = (p) => `${(p.first_name || '?')[0]}${(p.last_name || '')[0] || ''}`.toUpperCase();
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+  // ------------------------------------------------------------------ server calls
+  async function api(method, url, body) {
+    const opts = { method, headers: { 'X-DS': '1' }, credentials: 'same-origin' };
+    if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    let res;
+    try { res = await fetch(url, opts); } catch {
+      throw new Error('Cannot reach the DentoSense server. Check that the server computer is on and connected to the clinic network.');
+    }
+    const data = (res.headers.get('content-type') || '').includes('json') ? await res.json() : null;
+    if (res.status === 401 && state.user) { forceLogout('Your session ended. Please log in again.'); }
+    if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+    return data;
+  }
+
+  // Sends one file as the raw request body; its details go in X-… headers (values URI-encoded)
+  function uploadFile(url, file, headers, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      xhr.setRequestHeader('X-DS', '1');
+      xhr.setRequestHeader('Content-Type', file.type);
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name || 'photo.jpg'));
+      for (const [k, v] of Object.entries(headers)) if (v) xhr.setRequestHeader(k, encodeURIComponent(v));
+      xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+      xhr.onload = () => {
+        let data = null; try { data = JSON.parse(xhr.responseText); } catch { }
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new Error((data && data.error) || `Upload failed (${xhr.status})`));
+      };
+      xhr.onerror = () => reject(new Error('Upload failed: lost connection to the server.'));
+      xhr.send(file);
+    });
+  }
+
+  async function getStaff() {
+    if (!state.staff) state.staff = await api('GET', '/api/staff');
+    return state.staff;
+  }
+  function dentistOptions(staff, selected) {
+    const list = staff.filter((s) => s.role === 'dentist' || s.role === 'admin');
+    return `<option value="">— Not assigned —</option>` + list.map((s) =>
+      `<option value="${s.id}" ${String(s.id) === String(selected ?? '') ? 'selected' : ''}>${esc(s.full_name)}</option>`).join('');
+  }
+
+  // ------------------------------------------------------------------ toasts, modal
+  function toast(msg, kind = '') {
+    const el = document.createElement('div');
+    el.className = `toast ${kind}`; el.textContent = msg;
+    $('#toasts').appendChild(el);
+    setTimeout(() => el.remove(), kind === 'error' ? 6000 : 3500);
+  }
+
+  function closeModal() { $('#modal-root').innerHTML = ''; }
+  function openModal({ title, body, submitLabel = 'Save', onSubmit, wide = false }) {
+    const root = $('#modal-root');
+    root.innerHTML = `<div class="modal-backdrop"><form class="modal${wide ? ' wide' : ''}">
+      <header><h2>${esc(title)}</h2><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
+      <div class="modal-body">${body}</div>
+      <footer><span class="form-error"></span><button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn primary" type="submit">${esc(submitLabel)}</button></footer></form></div>`;
+    const form = $('form', root);
+    $$('[data-close]', root).forEach((b) => { b.onclick = closeModal; });
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('button[type=submit]', form); const err = $('.form-error', form);
+      btn.disabled = true; err.textContent = '';
+      try { await onSubmit(formData(form), form); closeModal(); }
+      catch (x) { err.textContent = x.message; }
+      finally { btn.disabled = false; }
+    };
+    setTimeout(() => { const f = $('input:not([type=hidden]), select, textarea', form); if (f) f.focus(); }, 30);
+    return form;
+  }
+  function formData(form) {
+    const o = Object.fromEntries(new FormData(form));
+    $$('input[type=checkbox][name]', form).forEach((c) => { o[c.name] = c.checked; });
+    return o;
+  }
+  const fld = (name, label, value = '', o = {}) => {
+    const attrs = `name="${name}" ${o.req ? 'required' : ''} ${o.placeholder ? `placeholder="${esc(o.placeholder)}"` : ''} ${o.max ? `max="${o.max}"` : ''}`;
+    let input;
+    if (o.textarea) input = `<textarea ${attrs}>${esc(value)}</textarea>`;
+    else if (o.options) input = `<select ${attrs}>${o.options.map((x) => { const [v, l] = Array.isArray(x) ? x : [x, x]; return `<option value="${esc(v)}" ${String(v) === String(value ?? '') ? 'selected' : ''}>${esc(l)}</option>`; }).join('')}</select>`;
+    else input = `<input type="${o.type || 'text'}" ${attrs} value="${esc(value)}" ${o.auto ? `autocomplete="${o.auto}"` : ''}>`;
+    return `<label class="field${o.full ? ' full' : ''}${o.cls ? ` ${o.cls}` : ''}"><span class="${o.req ? 'req' : ''}">${esc(label)}</span>${input}</label>`;
+  };
+
+  // Allergies and medical conditions: shown in red wherever the patient is in front of someone
+  function medAlert(p) {
+    const rows = [['Allergies', p.allergies], ['Medical conditions', p.medical_history]].filter((r) => r[1] && r[1].trim());
+    if (!rows.length) return '';
+    return `<div class="med-alert" role="alert"><div class="med-icon">⚠</div><div class="med-rows">${rows.map(([l, v]) =>
+      `<div class="med-row"><span class="med-l">${l}</span><span class="med-v">${esc(v)}</span></div>`).join('')}</div></div>`;
+  }
+  const medPills = (p, full) => `${p.allergies ? `<span class="pill-allergy">⚠ ${full ? `Allergy: ${esc(p.allergies)}` : 'Allergy'}</span>` : ''}${p.medical_history ? ` <span class="pill-allergy">⚕ ${full ? esc(p.medical_history) : 'Medical'}</span>` : ''}`;
+  // Treatment cost / paid / balance remaining for a patient (payments can be made in parts)
+  function acctHtml(a) {
+    if (!a || (!a.charged_cents && !a.paid_cents)) return '';
+    if (!a.charged_cents) return `<div class="acct"><div><span>Paid so far</span><b class="ok">${fmtMoney(a.paid_cents)}</b></div>
+      <div class="acct-note small muted">No treatment cost entered yet${can('charges.write') ? '' : ' (the dentist adds it)'}.</div></div>`;
+    const bal = a.balance_cents;
+    return `<div class="acct"><div><span>Total cost</span><b>${fmtMoney(a.charged_cents)}</b></div>
+      <div><span>Paid</span><b class="ok">${fmtMoney(a.paid_cents)}</b></div>
+      <div class="${bal > 0 ? 'owe' : 'clear'}"><span>${bal > 0 ? 'Balance remaining' : bal < 0 ? 'In credit' : 'Balance'}</span><b>${bal ? fmtMoney(Math.abs(bal)) : '✓ Fully paid'}</b></div></div>`;
+  }
+
+  // ------------------------------------------------------------------ live updates
+  function startLive() {
+    stopLive();
+    const es = new EventSource('/api/events');
+    state.es = es;
+    es.onopen = () => {
+      const wasDown = state.everConnected && !state.connected;
+      state.connected = true; state.everConnected = true; setLive();
+      if (wasDown) { toast('Reconnected to the server.', 'success'); refreshView(); }
+    };
+    es.onerror = async () => {
+      state.connected = false; setLive();
+      if (es.readyState === EventSource.CLOSED) {     // the server refused the stream (e.g. logged out)
+        try { const r = await fetch('/api/me'); if (r.status === 401) { forceLogout('Your session ended. Please log in again.'); return; } } catch { }
+        setTimeout(() => { if (state.user && state.es === es) startLive(); }, 3000);
+      }
+    };
+    es.onmessage = (e) => {
+      let ev; try { ev = JSON.parse(e.data); } catch { return; }
+      onLiveEvent(ev);
+    };
+  }
+  function stopLive() { if (state.es) { state.es.close(); state.es = null; } state.connected = false; }
+  function setLive() {
+    const el = $('#live'); if (!el) return;
+    el.className = `live ${state.connected ? 'on' : 'off'}`;
+    el.textContent = state.connected ? 'Live – connected' : 'Offline – reconnecting…';
+    const b = $('#offline');
+    if (b) b.classList.toggle('hidden', state.connected || !state.everConnected);
+  }
+  const refreshView = debounce(() => {
+    const v = state.view;
+    if (v.refresh) v.refresh().catch((e) => toast(e.message, 'error'));
+  }, 250);
+
+  function onLiveEvent(ev) {
+    if (ev.type === 'hello') return;
+    if (ev.type === 'logout') { forceLogout('An administrator changed your account. Please log in again.'); return; }
+    const mine = ev.by_id === state.user?.id;
+    if (!mine && ev.summary) toast(`${ev.by}: ${ev.summary}`);
+    if (ev.type === 'user') state.staff = null;
+    if (ev.type === 'payment-options') state.pay = null;
+    const v = state.view;
+    if (v.live && !v.live.includes('*') && !v.live.includes(ev.type)) return;
+    if (v.filter && !v.filter(ev)) return;
+    if (state.dirty && !v.handlesDirty) { if (!mine) showStale(ev); return; }
+    refreshView();
+  }
+  function showStale(ev) {
+    const b = $('#banner'); if (!b) return;
+    b.innerHTML = `<div class="stale-banner"><span><b>${esc(ev.by)}</b> just changed this record. Saving now will overwrite their change.</span>
+      <button class="btn sm" id="stale-reload">Discard my edits &amp; reload</button></div>`;
+    $('#stale-reload').onclick = () => { state.dirty = false; render(); };
+  }
+
+  // ------------------------------------------------------------------ session & routing
+  function setSession(me) {
+    state.user = me.user; state.perms = me.permissions || []; state.clinicName = me.clinicName; state.version = me.version;
+    state.staff = null;
+    document.title = `DentoSense · ${me.clinicName}`;
+  }
+  function forceLogout(message) {
+    if (!state.user) return;
+    state.user = null; stopLive();
+    renderAuth(message);
+  }
+
+  const ROUTES = [
+    ['dashboard', /^\/dashboard$/, viewDashboard],
+    ['patients', /^\/patients$/, viewPatients, 'patients.read'],
+    ['patients', /^\/patients\/new$/, viewPatientForm, 'patients.write'],
+    ['patients', /^\/patients\/(\d+)\/edit$/, viewPatientForm, 'patients.write'],
+    ['patients', /^\/patients\/(\d+)(?:\/(\w+))?$/, viewPatient, 'patients.read'],
+    ['records', /^\/records(?:\/patient\/(\d+))?$/, viewRecords, 'records.read'],
+    ['dashboard', /^\/visit\/(\d+)$/, viewVisit, 'appointments.read'],
+    ['appointments', /^\/appointments$/, viewAppointments, 'appointments.read'],
+    ['payments', /^\/payments$/, viewPayments, 'payments.read'],
+    ['users', /^\/users$/, viewUsers, 'users.manage'],
+    ['activity', /^\/activity$/, viewActivity, 'audit.read'],
+    ['settings', /^\/settings$/, viewSettings],
+  ];
+
+  window.addEventListener('beforeunload', (e) => { if (state.dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+  let lastHash = location.hash;
+  async function render() {
+    if (state.dirty && location.hash !== lastHash && !confirm('You have unsaved changes. Leave this page and lose them?')) {
+      history.replaceState(null, '', lastHash); return;
+    }
+    lastHash = location.hash;
+    closeModal(); closeLightbox();
+    state.dirty = false;
+    const view = state.view = {};
+    if (!state.user) return renderAuth();
+    ensureShell();
+    $('#banner').innerHTML = '';
+    const p = location.hash.replace(/^#/, '') || '/dashboard';
+    for (const [nav, re, fn, perm] of ROUTES) {
+      const m = p.match(re);
+      if (!m) continue;
+      if (perm && !can(perm)) break;
+      $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === nav));
+      const main = document.createElement('div');
+      main.innerHTML = '<div class="muted">Loading…</div>';
+      $('#main').replaceChildren(main);
+      window.scrollTo(0, 0);
+      try { await fn(main, m, view); }
+      catch (e) { main.innerHTML = `<div class="card"><h2>Could not load this page</h2><p class="muted">${esc(e.message)}</p><a class="btn" href="#/dashboard">Back to dashboard</a></div>`; }
+      return;
+    }
+    location.hash = '#/dashboard';
+  }
+
+  // Line icons drawn inline (no icon font or internet needed)
+  const ICON_PATHS = {
+    today: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+    patients: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2.1.7 3.5 2.8 3.5 5.7"/>',
+    records: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>',
+    calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+    payments: '<rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M2.5 10h19M6.5 15h4"/>',
+    staff: '<path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6z"/><path d="m9 12 2 2 4-4"/>',
+    activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+    settings: '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
+  };
+  const icon = (k) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[k]}</svg>`;
+
+  function ensureShell() {
+    if ($('#main')) return;
+    const nav = [
+      ['dashboard', '#/dashboard', icon('today'), 'Today', true],
+      ['patients', '#/patients', icon('patients'), 'Patients', can('patients.read')],
+      ['records', '#/records', icon('records'), 'Old records', can('records.read')],
+      ['appointments', '#/appointments', icon('calendar'), 'Appointments', can('appointments.read')],
+      ['payments', '#/payments', icon('payments'), 'Payments', can('payments.read')],
+      ['users', '#/users', icon('staff'), 'Staff & roles', can('users.manage')],
+      ['activity', '#/activity', icon('activity'), 'Activity log', can('audit.read')],
+      ['settings', '#/settings', icon('settings'), 'Settings & network', true],
+    ].filter((n) => n[4]);
+    app.innerHTML = `<div class="shell">
+      <aside class="sidebar">
+        <div class="brand"><img src="/favicon.svg" alt=""><div><b>DentoSense</b><span>${esc(state.clinicName)}</span></div></div>
+        <nav class="nav">${nav.map(([k, href, ico, label]) => `<a href="${href}" data-nav="${k}"><span class="ico">${ico}</span>${label}</a>`).join('')}</nav>
+        <div class="sidebar-foot">
+          <div class="who"><span class="who-av">${esc(state.user.full_name.split(/\s+/).filter((w) => !/^dr\.?$/i.test(w)).map((w) => w[0]).slice(0, 2).join('').toUpperCase())}</span>
+            <div><b>${esc(state.user.full_name)}</b>${esc(ROLE_LABEL[state.user.role])}</div></div>
+          <div id="live" class="live">Connecting…</div>
+          <button class="btn sm" id="logout">Log out</button>
+        </div>
+      </aside>
+      <main class="main">
+        <div id="offline" class="offline-banner hidden">Lost connection to the DentoSense server. Changes cannot be saved until it is back. Reconnecting automatically…</div>
+        <div id="banner"></div>
+        <div id="main"></div>
+      </main></div>`;
+    setLive();
+    $('#logout').onclick = async () => {
+      if (state.dirty && !confirm('You have unsaved changes. Log out anyway?')) return;
+      try { await api('POST', '/api/logout'); } catch { }
+      state.dirty = false; state.user = null; stopLive(); renderAuth();
+    };
+  }
+
+  // ------------------------------------------------------------------ login / first-time setup
+  async function renderAuth(message) {
+    let info;
+    try { info = await (await fetch('/api/setup')).json(); }
+    catch {
+      app.innerHTML = `<div class="auth"><div class="card"><h2>Cannot reach the server</h2><p class="muted">Make sure the DentoSense server computer is switched on, the DentoSense window is open on it, and this device is on the clinic network.</p><button class="btn primary" id="retry">Try again</button></div></div>`;
+      $('#retry').onclick = () => renderAuth(message);
+      return;
+    }
+    state.clinicName = info.clinicName;
+    const setup = info.needsSetup;
+    app.innerHTML = `<div class="auth"><div class="card">
+      <div class="brand-big"><img src="/favicon.svg" alt=""><h1>DentoSense</h1><div class="muted">${esc(info.clinicName)}</div></div>
+      ${setup ? `<p class="small muted" style="margin-top:0">Welcome! This is the first start. Create the <b>administrator</b> account. You will add the other staff (dentists, secretaries, assistants) after logging in.</p>` : ''}
+      ${message ? `<p class="alert-allergy" style="font-weight:500">${esc(message)}</p>` : ''}
+      <form id="auth-form">
+        ${setup ? fld('full_name', 'Your full name', '', { req: true }) : ''}
+        ${fld('username', 'Username', '', { req: true, auto: 'username' })}
+        ${fld('password', 'Password', '', { req: true, type: 'password', auto: setup ? 'new-password' : 'current-password' })}
+        ${setup ? fld('password2', 'Repeat password', '', { req: true, type: 'password', auto: 'new-password' }) : ''}
+        <span class="form-error"></span>
+        <button class="btn primary" type="submit">${setup ? 'Create administrator & start' : 'Log in'}</button>
+      </form>
+      <p class="small muted" style="text-align:center;margin-bottom:0">Version ${esc(info.version)}</p></div></div>`;
+    const form = $('#auth-form');
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const d = formData(form); const err = $('.form-error', form);
+      err.textContent = '';
+      if (setup && d.password !== d.password2) { err.textContent = 'The two passwords do not match.'; return; }
+      try {
+        const me = await api('POST', setup ? '/api/setup' : '/api/login', d);
+        setSession(me); startLive();
+        if (!location.hash || location.hash === '#/') location.hash = '#/dashboard';
+        render();
+      } catch (x) { err.textContent = x.message; }
+    };
+  }
+
+  // ------------------------------------------------------------------ dashboard
+  async function viewDashboard(main, m, view) {
+    const h = new Date().getHours();
+    const hello = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+    // One screen for the day: find a patient, register or check in, and the queue. Click a card to open the visit.
+    main.innerHTML = `
+      <div class="page-head"><div><h1>${hello}, ${esc(state.user.full_name)}</h1>
+        <div class="muted">${new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</div></div>
+        <div class="actions">${can('appointments.write') ? '<button class="btn primary" id="checkin">Check in a patient</button>' : ''}
+        ${can('patients.write') ? '<a class="btn" href="#/patients/new">+ New patient</a>' : ''}</div></div>
+      ${can('patients.read') ? `<div class="card today-search"><input id="dq" type="search" placeholder="Find a patient: name, phone or file number…" autocomplete="off">
+        <div id="dq-res" class="picker-results hidden"></div></div>` : ''}
+      ${can('appointments.read') ? '<div class="board" id="board"></div>' : ''}`;
+
+    async function load() {
+      if (!can('appointments.read')) return;
+      const appts = await api('GET', `/api/appointments?date=${today()}`);
+      const lanes = [['scheduled', 'Booked'], ['waiting', 'Waiting'], ['in_chair', 'In the chair'], ['done', 'Finished']];
+      const next = { scheduled: ['waiting', 'Arrived'], waiting: ['in_chair', 'Call in'], in_chair: ['done', 'Finish'] };
+      $('#board', main).innerHTML = lanes.map(([st, label]) => {
+        const items = appts.filter((a) => a.status === st);
+        return `<div class="lane lane-${st}"><h3><span class="lane-dot"></span>${label}<span class="lane-n">${items.length}</span></h3>${items.map((a) => `
+          <a class="qcard" href="#/visit/${a.id}"><div class="t">${esc(a.start_at.slice(11, 16))}${a.dentist_name ? ` · ${esc(a.dentist_name)}` : ''}</div>
+          <div class="n">${esc(fullName(a))}</div>
+          ${a.reason ? `<div class="small muted">${esc(a.reason)}</div>` : ''}
+          ${a.allergies || a.medical_history ? `<div class="med-pills">${medPills(a, true)}</div>` : ''}
+          ${can('appointments.write') && next[st] ? `<div class="acts"><button class="btn sm primary" data-appt="${a.id}" data-status="${next[st][0]}">${next[st][1]}</button></div>` : ''}
+          </a>`).join('') || '<div class="small muted" style="padding:4px">—</div>'}</div>`;
+      }).join('');
+    }
+    main.addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-appt]');
+      if (!b) return;
+      e.preventDefault();   // the button sits inside the card link: move the patient on without opening the visit
+      b.disabled = true;
+      try { await api('PUT', `/api/appointments/${b.dataset.appt}`, { status: b.dataset.status }); await load(); }
+      catch (x) { toast(x.message, 'error'); b.disabled = false; }
+    });
+    const ci = $('#checkin', main);
+    if (ci) ci.onclick = () => appointmentModal({ checkIn: true, onSaved: load });
+    const dq = $('#dq', main), dres = $('#dq-res', main);
+    if (dq) {
+      dq.addEventListener('input', debounce(async () => {
+        const term = dq.value.trim();
+        if (!term) { dres.classList.add('hidden'); return; }
+        try {
+          const list = await api('GET', `/api/patients?q=${encodeURIComponent(term)}&limit=10`);
+          dres.classList.remove('hidden');
+          dres.innerHTML = list.map((p) => `<a href="#/patients/${p.id}"><b>${esc(fullName(p))}</b>
+            <span class="small muted">${esc(p.file_no)} · ${esc(p.phone || 'no phone')}</span></a>`).join('')
+            || `<div class="small muted" style="padding:8px">No patient found.${can('patients.write') ? ' <a href="#/patients/new">Register a new patient</a>' : ''}</div>`;
+        } catch (x) { toast(x.message, 'error'); }
+      }, 200));
+    }
+    view.live = ['patient', 'appointment', 'user'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ patients list
+  async function viewPatients(main, m, view) {
+    main.innerHTML = `<div class="page-head"><h1>Patients</h1><div class="actions">
+      ${can('patients.write') ? '<a class="btn primary" href="#/patients/new">+ Register new patient</a>' : ''}</div></div>
+      <div class="card"><input id="q" type="search" placeholder="Search by name, phone, file number (DS-00012) or ID number…" autofocus>
+      <div class="table-wrap" style="margin-top:12px"><table class="table"><thead><tr><th>File no.</th><th>Name</th><th>Age / sex</th><th>Phone</th><th>Last visit</th></tr></thead><tbody id="rows"></tbody></table></div>
+      <div class="small muted" id="count"></div></div>`;
+    let q = '';
+    async function load() {
+      const list = await api('GET', `/api/patients?q=${encodeURIComponent(q)}&limit=200`);
+      $('#rows', main).innerHTML = list.map((p) => `<tr class="click" data-id="${p.id}">
+        <td class="nowrap"><span class="code">${esc(p.file_no)}</span></td>
+        <td><b>${esc(fullName(p))}</b>${p.allergies || p.medical_history ? `<div class="med-pills">${medPills(p)}</div>` : ''}</td>
+        <td>${age(p.dob) ?? '—'}${p.gender ? ` / ${esc(p.gender[0])}` : ''}</td>
+        <td class="nowrap">${esc(p.phone || '—')}</td><td>${fmtDate(p.last_visit)}</td></tr>`).join('')
+        || `<tr><td colspan="5" class="empty">${q ? 'No patient matches this search.' : 'No patients registered yet.'}</td></tr>`;
+      $('#count', main).textContent = list.length >= 200 ? 'Showing the 200 most recently updated. Search to narrow down.' : '';
+    }
+    $('#q', main).addEventListener('input', debounce((e) => { q = e.target.value.trim(); load().catch((x) => toast(x.message, 'error')); }, 250));
+    $('#rows', main).addEventListener('click', (e) => { const tr = e.target.closest('tr[data-id]'); if (tr) location.hash = `#/patients/${tr.dataset.id}`; });
+    view.live = ['patient', 'visit', 'image'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ register / edit patient
+  async function viewPatientForm(main, m, view) {
+    const id = m[1] ? Number(m[1]) : null;
+    const p = id ? await api('GET', `/api/patients/${id}`) : {};
+    // Only what the front desk needs on day one is shown; the rest is folded away under "More details"
+    const MORE = ['national_id', 'occupation', 'alt_phone', 'email', 'address', 'emergency_name', 'emergency_phone', 'referred_by', 'medications', 'insurance_provider', 'insurance_number', 'notes'];
+    const hasMore = MORE.some((k) => p[k]);
+    main.innerHTML = `<div class="page-head"><div><h1>${id ? `Edit ${esc(fullName(p))}` : 'New patient'}</h1>
+      ${id ? `<div class="muted">File ${esc(p.file_no)}</div>` : '<div class="muted">Only the name is required. Everything else can be added later.</div>'}</div></div>
+      <form class="card" id="pform">
+        <div class="form-grid cols-3">
+          ${fld('first_name', 'First name', p.first_name, { req: true })}
+          ${fld('last_name', 'Last name', p.last_name, { req: true })}
+          ${fld('phone', 'Phone', p.phone, { type: 'tel' })}
+          ${fld('gender', 'Sex', p.gender, { options: ['', 'Female', 'Male', 'Other'] })}
+          ${fld('dob', 'Date of birth', p.dob, { type: 'date', max: today() })}
+        </div>
+        <div class="form-grid" style="margin-top:12px">
+          ${fld('allergies', '⚠ Allergies', p.allergies, { textarea: true, cls: 'field-alert', placeholder: 'e.g. Penicillin, latex. Leave empty if none.' })}
+          ${fld('medical_history', '⚠ Medical conditions', p.medical_history, { textarea: true, cls: 'field-alert', placeholder: 'Diabetes, heart problems, pregnancy, bleeding disorders… Leave empty if none.' })}
+        </div>
+        <details class="more" ${hasMore ? 'open' : ''}><summary>More details (contact, emergency, insurance…)</summary>
+          <div class="form-grid cols-3">
+            ${fld('alt_phone', 'Other phone', p.alt_phone, { type: 'tel' })}
+            ${fld('email', 'Email', p.email, { type: 'email' })}
+            ${fld('national_id', 'ID / passport no.', p.national_id)}
+            ${fld('address', 'Address', p.address, { full: true })}
+            ${fld('emergency_name', 'Emergency contact', p.emergency_name)}
+            ${fld('emergency_phone', 'Emergency phone', p.emergency_phone, { type: 'tel' })}
+            ${fld('occupation', 'Occupation', p.occupation)}
+            ${fld('insurance_provider', 'Insurance provider', p.insurance_provider)}
+            ${fld('insurance_number', 'Insurance / member no.', p.insurance_number)}
+            ${fld('referred_by', 'Referred by', p.referred_by)}
+            ${fld('medications', 'Current medications', p.medications, { textarea: true, full: true })}
+            ${fld('notes', 'Front-desk notes', p.notes, { textarea: true, full: true })}
+          </div></details>
+        ${!id && can('appointments.write') ? `<div class="checkin-box">
+          <label class="check"><input type="checkbox" name="check_in" checked> <b>Check in now</b> (patient is here today)</label>
+          ${fld('check_in_reason', 'Reason for visit', '', { placeholder: 'e.g. Toothache, cleaning, consultation' })}</div>` : ''}
+        <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center">
+          <span class="form-error"></span>
+          <a class="btn ghost" href="${id ? `#/patients/${id}` : '#/patients'}">Cancel</a>
+          <button class="btn primary" type="submit">${id ? 'Save changes' : 'Register patient'}</button></div>
+      </form>`;
+    const form = $('#pform', main);
+    form.addEventListener('input', () => { state.dirty = true; });
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('button[type=submit]', form); const err = $('.form-error', form);
+      btn.disabled = true; err.textContent = '';
+      try {
+        const saved = await api(id ? 'PUT' : 'POST', id ? `/api/patients/${id}` : '/api/patients', formData(form));
+        state.dirty = false;
+        toast(id ? 'Changes saved.' : `${fullName(saved)} registered as ${saved.file_no}.`, 'success');
+        location.hash = saved.checked_in_appointment_id ? `#/visit/${saved.checked_in_appointment_id}` : `#/patients/${saved.id}`;
+      } catch (x) { err.textContent = x.message; btn.disabled = false; }
+    };
+    if (id) { view.live = ['patient']; view.filter = (ev) => ev.patient_id === id; view.refresh = async () => render(); }   // untouched form: reload with the other person's changes
+  }
+
+  // ------------------------------------------------------------------ patient portal
+  async function viewPatient(main, m, view) {
+    const id = Number(m[1]);
+    // Three tabs: Visits (everything that happened, newest first), Details (who they are + doctor's notes), Images
+    const tabs = [['visits', 'Visits'], ['details', 'Details'], can('images.read') && ['images', 'Images']].filter(Boolean);
+    const OLD_TABS = { overview: 'details', notes: 'details', payments: 'visits', appointments: 'visits' };   // old links still work
+    const want = OLD_TABS[m[2]] || m[2];
+    const tab = tabs.some((t) => t[0] === want) ? want : 'visits';
+    main.innerHTML = `<div id="phead"></div>
+      <div class="tabs">${tabs.map(([k, l]) => `<a href="#/patients/${id}/${k}" class="${k === tab ? 'active' : ''}">${l}<span id="cnt-${k}"></span></a>`).join('')}</div>
+      <div id="ptab"></div>`;
+    let p = await api('GET', `/api/patients/${id}`);
+
+    function renderHead() {
+      const a = age(p.dob);
+      $('#phead', main).innerHTML = `<div class="card"><div class="patient-head">
+        <div class="avatar">${esc(initials(p))}</div>
+        <div class="info"><h1>${esc(fullName(p))} <span class="code small">${esc(p.file_no)}</span></h1>
+          <div class="meta"><span>${a !== null ? `${a} yrs` : 'Age not recorded'}${p.gender ? `, ${esc(p.gender)}` : ''}</span>
+          ${p.phone ? `<span>☎ ${esc(p.phone)}</span>` : ''}<span>Last visit: ${fmtDate(p.last_visit)}</span>
+          ${p.account && p.account.balance_cents > 0 ? `<span class="owe-chip">Balance due: ${fmtMoney(p.account.balance_cents)}</span>` : ''}</div></div>
+        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap">
+          ${can('appointments.write') ? `<button class="btn primary" id="p-checkin">Check in now</button><button class="btn" id="p-book">Book appointment</button>` : ''}
+          ${can('records.read') && p.record_count ? `<a class="btn" href="#/records/patient/${id}">🗂 Old records (${p.record_count})</a>` : ''}
+        </div></div>
+        ${medAlert(p)}</div>`;
+      const ci = $('#p-checkin', main), bk = $('#p-book', main);
+      if (ci) ci.onclick = () => appointmentModal({ patient: p, checkIn: true, onSaved: refresh });
+      if (bk) bk.onclick = () => appointmentModal({ patient: p, onSaved: refresh });
+      const cimg = $('#cnt-images', main); if (cimg) cimg.textContent = p.image_count ? ` (${p.image_count})` : '';
+    }
+
+    const el = $('#ptab', main);
+    const tabImpl = { visits: tabTimeline, details: tabDetails, images: tabImages }[tab](el, id, () => p);
+    async function refresh() {
+      try { p = await api('GET', `/api/patients/${id}`); }
+      catch (x) {
+        main.innerHTML = `<div class="card"><h2>This patient record is no longer available</h2><p class="muted">${esc(x.message)}</p><a class="btn" href="#/patients">Back to patients</a></div>`;
+        view.refresh = null; return;
+      }
+      renderHead(); await tabImpl.refresh();
+    }
+    renderHead();
+    await tabImpl.refresh();
+    view.live = ['patient', 'image', 'record', 'visit', 'note', 'payment', 'charge', 'payment-options', 'appointment', 'user'];
+    view.filter = (ev) => ev.type === 'user' || ev.type === 'payment-options' || ev.patient_id === id;
+    view.refresh = refresh;
+  }
+
+  // ---- Details tab: the doctor's general notes about the patient, then their details (only filled-in fields)
+  function tabDetails(el, id, getP) {
+    el.innerHTML = `${can('notes.read') ? '<div id="d-notes"></div>' : ''}<div id="d-info"></div>`;
+    const notes = can('notes.read') ? tabNotes($('#d-notes', el), id) : null;
+    const info = $('#d-info', el);
+    const row = (label, v) => (v ? `<dt>${label}</dt><dd>${esc(v)}</dd>` : '');
+    info.onclick = async (e) => {
+      if (!e.target.closest('#p-del')) return;
+      const p = getP();
+      const typed = prompt(`This permanently deletes ${fullName(p)} with ALL visits, images and appointments.\n\nType the file number ${p.file_no} to confirm:`);
+      if (typed === null) return;
+      if (typed.trim().toUpperCase() !== p.file_no) { toast('File number did not match. Nothing was deleted.', 'error'); return; }
+      try { await api('DELETE', `/api/patients/${id}`); toast('Patient deleted.'); location.hash = '#/patients'; }
+      catch (x) { toast(x.message, 'error'); }
+    };
+    return {
+      async refresh() {
+        const p = getP();
+        const rows = [row('Date of birth', p.dob ? `${fmtDate(p.dob)} (${age(p.dob)} yrs)` : ''), row('Sex', p.gender), row('Phone', p.phone),
+          row('Other phone', p.alt_phone), row('Email', p.email), row('Address', p.address),
+          row('Emergency contact', [p.emergency_name, p.emergency_phone].filter(Boolean).join(' · ')), row('ID / passport', p.national_id),
+          row('Occupation', p.occupation), row('Medications', p.medications),
+          row('Insurance', [p.insurance_provider, p.insurance_number].filter(Boolean).join(' · ')), row('Referred by', p.referred_by),
+          row('Front-desk notes', p.notes)].join('');
+        info.innerHTML = `<div class="card"><div class="card-head"><h2>Patient details</h2>
+            ${can('patients.write') ? `<a class="btn sm" href="#/patients/${id}/edit">Edit details</a>` : ''}</div>
+          ${rows ? `<dl class="details">${rows}</dl>` : '<p class="muted" style="margin:0">Only the name has been recorded so far.</p>'}
+          <div class="details-foot"><span class="small muted">Registered ${fmtDate(p.created_at)} by ${esc(p.created_by_name || '—')}</span>
+            ${can('patients.delete') ? '<button class="btn sm danger" id="p-del">Delete patient</button>' : ''}</div></div>`;
+        if (notes) await notes.refresh();
+      },
+    };
+  }
+
+  // ---- images tab: capture / upload / gallery
+  // ---- images tab (clinical photos & X-rays)
+  function tabImages(el, id, getP) {
+    let images = []; let filter = 'All';
+    el.innerHTML = `${can('images.write') ? `<div class="card"><div class="dropzone" id="dz">
+        <b>Add photos, X-rays or scanned documents</b>
+        <div class="small muted">Drag files here, take a photo with this device's camera, or choose files (JPG, PNG, PDF…).</div>
+        <div class="btns"><button type="button" class="btn primary" id="take">📷 Take photo</button>
+        <button type="button" class="btn" id="choose">Choose files…</button></div>
+        <input type="file" id="f-take" accept="image/*" capture="environment" hidden>
+        <input type="file" id="f-choose" accept="image/*,application/pdf" multiple hidden>
+        <div class="upload-meta">
+          ${fld('u-cat', 'Type', 'Intraoral photo', { options: IMAGE_CATEGORIES })}
+          ${fld('u-tooth', 'Tooth / area', '', { placeholder: 'e.g. 36, upper left' })}
+          ${fld('u-cap', 'Caption', '', { placeholder: 'e.g. Before root canal' })}</div>
+        <div id="u-status"></div></div></div>` : ''}
+      <div class="gallery-bar"><div class="filters" id="filters"></div><button class="btn sm hidden" id="print-shown">🖨 Print</button></div><div id="gallery"></div>`;
+
+    if (can('images.write')) {
+      wireDropzone(el, async (files) => {
+        const headers = { 'X-Category': $('[name=u-cat]', el).value, 'X-Tooth': $('[name=u-tooth]', el).value.trim(), 'X-Caption': $('[name=u-cap]', el).value.trim() };
+        const ok = await uploadMany(files, `/api/patients/${id}/images`, () => headers, $('#u-status', el));
+        if (ok) $('#u-status', el).innerHTML = `<div class="small" style="margin-top:10px;color:var(--ok)">✓ ${ok} file${ok > 1 ? 's' : ''} added to ${esc(fullName(getP()))}'s record.</div>`;
+        $('[name=u-cap]', el).value = '';
+        await load();
+      });
+    }
+    const viewer = {
+      fileUrl: (img) => `/api/images/${img.id}/file`,
+      title: (img) => `${esc(img.category || 'Image')}${img.tooth ? ` · tooth/area ${esc(img.tooth)}` : ''}`,
+      who: () => `${esc(fullName(getP()))} (${esc(getP().file_no)})`, canEdit: can('images.write'), canDelete: can('images.delete'), noun: 'image',
+      editModal: (img, saved) => openModal({
+        title: 'Image details',
+        body: `<div class="form-grid">${fld('category', 'Type', img.category, { options: IMAGE_CATEGORIES })}${fld('tooth', 'Tooth / area', img.tooth)}
+          ${fld('caption', 'Caption', img.caption, { full: true })}</div>`,
+        onSubmit: async (d) => saved(await api('PUT', `/api/images/${img.id}`, d)),
+      }),
+      remove: (img) => api('DELETE', `/api/images/${img.id}`),
+    };
+    function draw() {
+      const cats = ['All', ...new Set(images.map((i) => i.category || 'Other'))];
+      if (!cats.includes(filter)) filter = 'All';
+      $('#filters', el).innerHTML = images.length ? cats.map((c) => `<button class="chip ${c === filter ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('') : '';
+      const shown = images.filter((i) => filter === 'All' || (i.category || 'Other') === filter);
+      const pb = $('#print-shown', el);
+      const printable = shown.filter((i) => i.mime !== 'application/pdf').length;
+      pb.classList.toggle('hidden', !printable);
+      pb.textContent = `🖨 Print ${filter === 'All' ? 'all' : `these`} (${printable})`;
+      pb.onclick = () => printImages(shown, viewer);
+      if (!shown.length) { $('#gallery', el).innerHTML = '<div class="card empty">No images yet.</div>'; return; }
+      let html = ''; let lastDay = '';
+      shown.forEach((img, idx) => {
+        const day = today(new Date(img.created_at));
+        if (day !== lastDay) { if (lastDay) html += '</div>'; html += `<div class="date-group">${fmtDate(day)}</div><div class="gallery">`; lastDay = day; }
+        html += thumbHtml(img, idx, viewer.fileUrl(img), `${esc(img.category || 'Other')}${img.tooth ? ` · ${esc(img.tooth)}` : ''}`, esc(img.caption || ''));
+      });
+      $('#gallery', el).innerHTML = `${html}</div>`;
+      $('#gallery', el).onclick = (e) => { const t = e.target.closest('.thumb'); if (t) openLightbox(shown, Number(t.dataset.idx), load, viewer); };
+    }
+    $('#filters', el).onclick = (e) => { const c = e.target.closest('[data-cat]'); if (c) { filter = c.dataset.cat; draw(); } };
+    async function load() { images = await api('GET', `/api/patients/${id}/images`); draw(); }
+    return { refresh: load };
+  }
+
+  // ---- shared upload / gallery helpers
+  function wireDropzone(el, onFiles) {
+    const dz = $('#dz', el);
+    const pass = (files) => {
+      const ok = [...files].filter((f) => {
+        if (UPLOAD_TYPES.includes(f.type)) return true;
+        toast(`${f.name}: this file type cannot be uploaded.`, 'error'); return false;
+      });
+      if (ok.length) onFiles(ok);
+    };
+    $('#take', el).onclick = () => $('#f-take', el).click();
+    $('#choose', el).onclick = () => $('#f-choose', el).click();
+    ['f-take', 'f-choose'].forEach((k) => { const inp = $(`#${k}`, el); inp.onchange = () => { pass(inp.files); inp.value = ''; }; });
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+    dz.addEventListener('drop', (e) => { e.preventDefault(); dz.classList.remove('over'); pass(e.dataTransfer.files); });
+  }
+  // Uploads files one after another with a progress bar. headersFor(i, n) gives each file's details.
+  async function uploadMany(files, url, headersFor, status) {
+    let ok = 0;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      status.innerHTML = `<div class="small" style="margin-top:10px">Uploading ${i + 1} of ${files.length}: ${esc(f.name)} (${fmtSize(f.size)})</div><div class="progress"><div></div></div>`;
+      const bar = $('.progress > div', status);
+      try { await uploadFile(url, f, headersFor(i, files.length), (r) => { bar.style.width = `${Math.round(r * 100)}%`; }); ok++; }
+      catch (x) { toast(`${f.name}: ${x.message}`, 'error'); }
+    }
+    status.innerHTML = '';
+    return ok;
+  }
+  const thumbHtml = (img, idx, url, title, sub, cls = '') => `<div class="thumb ${cls}" data-idx="${idx}"><div class="img">${img.mime === 'application/pdf'
+    ? '<span class="pdf">PDF</span>' : `<img loading="lazy" src="${url}" alt="">`}</div><div class="cap"><b>${title}</b>${sub}</div></div>`;
+
+  // Print images, one per page, each with the clinic, patient, type, caption and date. Uses a hidden frame,
+  // so the browser's normal print dialog appears (choose a printer or "Save as PDF"). PDFs are printed from their own viewer.
+  async function printImages(list, v) {
+    const imgs = list.filter((i) => i.mime !== 'application/pdf');
+    if (!imgs.length) { toast('PDF documents are printed from the PDF itself: click "Open PDF" and print it there.', 'error'); return; }
+    const fr = document.createElement('iframe');
+    fr.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+    document.body.appendChild(fr);
+    const who = v.who ? v.who() : '';
+    const printed = fmtDateTime(new Date().toISOString());
+    const doc = fr.contentDocument;
+    doc.open();
+    doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(state.clinicName)}</title><style>
+      @page { margin: 12mm; }
+      body { font-family: "Segoe UI", Arial, sans-serif; color: #111; margin: 0; }
+      .page { break-after: page; page-break-after: always; }
+      .page:last-child { break-after: auto; page-break-after: auto; }
+      header { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid #888; padding-bottom: 6px; margin-bottom: 10px; font-size: 12px; }
+      .img { text-align: center; }
+      img { width: 100%; max-height: 215mm; object-fit: contain; }
+      footer { font-size: 12px; margin-top: 8px; border-top: 1px solid #ddd; padding-top: 6px; }
+    </style></head><body>${imgs.map((img) => `<div class="page">
+      <header><div><b>${esc(state.clinicName)}</b>${who ? ` · ${who}` : ''}</div><div>Printed ${printed}</div></header>
+      <div class="img"><img src="${v.fileUrl(img)}" alt=""></div>
+      <footer><b>${v.title(img)}</b>${img.caption ? ` · ${esc(img.caption)}` : ''}<br>Added ${fmtDateTime(img.created_at)}</footer></div>`).join('')}
+      </body></html>`);
+    doc.close();
+    toast(imgs.length > 1 ? `Preparing ${imgs.length} images for printing…` : 'Preparing to print…');
+    await Promise.all([...doc.images].map((i) => (i.complete ? null : new Promise((r) => { i.onload = r; i.onerror = r; }))));
+    const w = fr.contentWindow;
+    w.addEventListener('afterprint', () => setTimeout(() => fr.remove(), 500));
+    setTimeout(() => fr.remove(), 10 * 60 * 1000);   // fallback clean-up
+    w.focus(); w.print();
+  }
+
+  let lbKeys = null;
+  function closeLightbox() {
+    const lb = $('.lightbox'); if (lb) lb.remove();
+    if (lbKeys) { document.removeEventListener('keydown', lbKeys); lbKeys = null; }
+  }
+  // v = { fileUrl(img), title(img) (HTML), canEdit, canDelete, editModal(img, saved), remove(img), noun }
+  function openLightbox(list, idx, onChange, v) {
+    closeLightbox();
+    const lb = document.createElement('div');
+    lb.className = 'lightbox';
+    document.body.appendChild(lb);
+    function show() {
+      const img = list[idx]; const url = v.fileUrl(img);
+      lb.innerHTML = `<div class="lb-top"><div><b>${v.title(img)}</b>
+          <span class="small" style="opacity:.7"> &nbsp;${idx + 1} / ${list.length}</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${img.mime === 'application/pdf' ? `<a class="btn sm" href="${url}" target="_blank" rel="noopener">Open PDF</a>` : ''}
+          ${img.mime === 'application/pdf' ? '' : '<button class="btn sm" id="lb-print" title="Print this image">🖨 Print</button>'}
+          ${list.length > 1 ? `<button class="btn sm" id="lb-print-all" title="Print every image in this set, one per page">🖨 Print all ${list.length}</button>` : ''}
+          <a class="btn sm" href="${url}?download=1">Download</a>
+          ${v.canEdit ? '<button class="btn sm" id="lb-edit">Edit details</button>' : ''}
+          ${v.canDelete ? '<button class="btn sm" id="lb-del">Delete</button>' : ''}
+          <button class="btn sm" id="lb-close">Close ✕</button></div></div>
+        <div class="lb-stage">${img.mime === 'application/pdf' ? `<a class="btn" href="${url}" target="_blank" rel="noopener">Open PDF document</a>`
+          : `<img src="${url}" alt="" title="Click to zoom">`}
+          ${list.length > 1 ? '<button class="nav-btn prev" aria-label="Previous">‹</button><button class="nav-btn next" aria-label="Next">›</button>' : ''}</div>
+        <div class="lb-info">${esc(img.caption || '')}<br><span style="opacity:.7">uploaded ${fmtDateTime(img.created_at)} · by ${esc(img.uploaded_by_name || '—')} · ${fmtSize(img.size)}${img.original_name ? ` · ${esc(img.original_name)}` : ''}</span></div>`;
+      $('#lb-close', lb).onclick = closeLightbox;
+      const pr = $('#lb-print', lb), pa = $('#lb-print-all', lb);
+      if (pr) pr.onclick = () => printImages([img], v);
+      if (pa) pa.onclick = () => printImages(list, v);
+      const im = $('.lb-stage img', lb);
+      if (im) im.onclick = () => { im.style.transform = im.style.transform ? '' : 'scale(2)'; };
+      const pv = $('.prev', lb), nx = $('.next', lb);
+      if (pv) pv.onclick = () => step(-1);
+      if (nx) nx.onclick = () => step(1);
+      const ed = $('#lb-edit', lb);
+      if (ed) ed.onclick = () => v.editModal(img, (u) => { list[idx] = u; show(); onChange(); });
+      const del = $('#lb-del', lb);
+      if (del) del.onclick = async () => {
+        if (!confirm(`Delete this ${v.noun} permanently?`)) return;
+        try { await v.remove(img); toast('Deleted.'); closeLightbox(); onChange(); }
+        catch (x) { toast(x.message, 'error'); }
+      };
+    }
+    function step(d) { idx = (idx + d + list.length) % list.length; show(); }
+    lbKeys = (e) => {
+      if ($('#modal-root').innerHTML) return;
+      if (e.key === 'Escape') closeLightbox();
+      if (e.key === 'ArrowLeft') step(-1);
+      if (e.key === 'ArrowRight') step(1);
+    };
+    document.addEventListener('keydown', lbKeys);
+    show();
+  }
+
+  // ---- visits tab
+  // ---- Visit history: one entry per visit with its doctor's notes, payments and photos together
+  // ---- Visits tab: one list of everything that happened to this patient, newest first.
+  // Each visit shows its notes, payment and photos together; upcoming appointments sit on top.
+  function tabTimeline(el, id, getP) {
+    el.innerHTML = '<div id="tl"></div>';
+    let data = null; const imgs = {}; const pays = {}; const chgs = {};
+    const viewer = {
+      fileUrl: (img) => `/api/images/${img.id}/file`,
+      title: (img) => `${esc(img.category || 'Image')}${img.tooth ? ` · tooth/area ${esc(img.tooth)}` : ''}`,
+      who: () => `${esc(fullName(getP()))} (${esc(getP().file_no)})`, canEdit: false, canDelete: false, noun: 'image', remove: () => { },
+    };
+    const payLine = (y) => { pays[y.id] = y; return `<span>💳 <b>${fmtMoney(y.amount_cents)}</b> · ${esc(y.method_name)}${y.description ? ` · ${esc(y.description)}` : ''}${y.reference ? ` <span class="small muted">· ${esc(y.reference)}</span>` : ''}
+      ${can('payments.edit') ? ` <button class="link-btn" data-yedit="${y.id}">correct</button>` : ''}</span>`; };
+    const chargeLine = (c) => { chgs[c.id] = c; return `<span class="chg">🦷 Cost <b>${fmtMoney(c.amount_cents)}</b> · ${esc(c.description)}
+      ${can('charges.write') ? ` <button class="link-btn" data-cedit="${c.id}">edit</button>` : ''}</span>`; };
+    function entryHtml(en) {
+      if (en.charge) return `<div class="visit"><div class="visit-head"><div><b>${fmtDate(en.charge.charged_on)}</b> · Treatment cost</div></div>
+        <div class="visit-pay">${chargeLine(en.charge)}</div></div>`;
+      if (en.payment) return `<div class="visit"><div class="visit-head"><div><b>${fmtDate(en.payment.paid_on)}</b> · Payment</div></div>
+        <div class="visit-pay">${payLine(en.payment)}</div></div>`;
+      const a = en.appointment, v = en.visit;
+      if (v) imgs[v.id] = v.images;
+      const notes = v ? [['Complaint', v.complaint], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Notes', v.notes]].filter((r) => r[1]) : [];
+      const status = a && a.status !== 'done' ? ` <span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span>` : '';
+      return `<div class="visit"><div class="visit-head">
+        <div><b>${fmtDate(v ? (a ? a.start_at.slice(0, 10) : v.visit_date) : a.start_at.slice(0, 10))}</b>${(v && v.dentist_name) || (a && a.dentist_name) ? ` · ${esc((v && v.dentist_name) || a.dentist_name)}` : ''}
+          ${v && v.teeth ? ` · teeth <span class="code">${esc(v.teeth)}</span>` : ''}${status}
+          ${a && a.reason && !(v && v.complaint) ? `<div class="small muted">${esc(a.reason)}</div>` : ''}</div>
+        <div class="nowrap">${a ? `<a class="btn sm" href="#/visit/${a.id}">Open</a>` : ''}
+          ${v && !a && can('visits.write') ? ` <button class="btn sm" data-edit="${v.id}">Edit</button>` : ''}
+          ${v && can('visits.delete') ? ` <button class="btn sm danger" data-del="${v.id}" title="Delete this visit's notes">✕</button>` : ''}</div></div>
+        ${notes.length ? `<dl class="details">${notes.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl>` : ''}
+        ${v && (v.charges.length || v.payments.length) ? `<div class="visit-pay">${v.charges.map(chargeLine).join('')}${v.payments.map(payLine).join('')}</div>` : ''}
+        ${v && v.images.length ? `<div class="visit-photos" data-vid="${v.id}">${v.images.map((img, i) => `<div class="mini-thumb" data-idx="${i}">${img.mime === 'application/pdf' ? 'PDF' : `<img loading="lazy" src="/api/images/${img.id}/file" alt="">`}</div>`).join('')}</div>` : ''}
+      </div>`;
+    }
+    async function load() {
+      if (can('payments.read')) await getPaySettings().catch(() => null);
+      data = await api('GET', `/api/patients/${id}/timeline`);
+      const up = data.upcoming;
+      $('#tl', el).innerHTML = `
+        ${up.length ? `<div class="card upcoming"><h2>Coming up</h2>${up.map((a) => `<div class="up-row">
+          <span><b>${fmtAppt(a.start_at)}</b>${a.reason ? ` · ${esc(a.reason)}` : ''}${a.dentist_name ? ` <span class="small muted">· ${esc(a.dentist_name)}</span>` : ''}</span>
+          ${can('appointments.write') ? `<button class="btn sm" data-aedit="${a.id}">Change</button>` : ''}</div>`).join('')}</div>` : ''}
+        <div class="card"><div class="card-head"><h2>Visits</h2><div class="actions">
+          ${can('visits.write') ? '<button class="btn sm" id="v-add" title="A visit that did not go through the queue, e.g. an old one">+ Past visit</button>' : ''}
+          ${can('charges.write') ? '<button class="btn sm" id="c-add" title="A treatment cost not linked to a visit, e.g. a treatment plan paid in parts">+ Cost</button>' : ''}
+          ${can('payments.write') ? '<button class="btn sm" id="y-add" title="A payment not linked to a visit, e.g. part of the balance paid later">+ Payment</button>' : ''}</div></div>
+        ${acctHtml(data.account)}
+        ${data.entries.map(entryHtml).join('') || `<div class="empty">No visits yet.${can('appointments.write') ? ' Use <b>Check in now</b> above when the patient arrives.' : ''}</div>`}</div>`;
+    }
+    el.onclick = async (e) => {
+      const th = e.target.closest('.mini-thumb');
+      if (th) return openLightbox(imgs[th.parentElement.dataset.vid], Number(th.dataset.idx), load, viewer);
+      if (e.target.closest('#v-add')) return visitModal(id, null, load);
+      if (e.target.closest('#y-add')) return paymentModal({ patient: getP(), balance: data.account && data.account.balance_cents, onSaved: load });
+      if (e.target.closest('#c-add')) return chargeModal({ patient: getP(), onSaved: load });
+      const ce = e.target.closest('[data-cedit]');
+      if (ce) return chargeModal({ charge: chgs[ce.dataset.cedit], onSaved: load });
+      const ye = e.target.closest('[data-yedit]');
+      if (ye) return paymentModal({ payment: pays[ye.dataset.yedit], onSaved: load });
+      const ae = e.target.closest('[data-aedit]');
+      if (ae) return appointmentModal({ appt: data.upcoming.find((a) => a.id === Number(ae.dataset.aedit)), onSaved: load });
+      const ed = e.target.closest('[data-edit]');
+      if (ed) {
+        const en = data.entries.find((x) => x.visit && x.visit.id === Number(ed.dataset.edit));
+        return visitModal(id, en.visit, load);
+      }
+      const del = e.target.closest('[data-del]');
+      if (del && confirm('Delete the notes of this visit permanently?')) {
+        try { await api('DELETE', `/api/visits/${del.dataset.del}`); await load(); } catch (x) { toast(x.message, 'error'); }
+      }
+    };
+    return { refresh: load };
+  }
+  async function visitModal(pid, v, onSaved) {
+    const staff = await getStaff();
+    const me = state.user;
+    const defDentist = v ? v.dentist_id : (me.role === 'dentist' ? me.id : '');
+    openModal({
+      title: v ? 'Edit visit note' : 'New visit note', wide: true,
+      body: `<div class="form-grid cols-3">
+        ${fld('visit_date', 'Date', v ? v.visit_date : today(), { type: 'date', req: true })}
+        <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, defDentist)}</select></label>
+        ${fld('teeth', 'Teeth (FDI numbers)', v?.teeth, { placeholder: 'e.g. 36, 37' })}</div>
+        <div class="form-grid" style="margin-top:12px">
+        ${fld('complaint', 'Chief complaint', v?.complaint, { textarea: true })}
+        ${fld('diagnosis', 'Diagnosis / findings', v?.diagnosis, { textarea: true })}
+        ${fld('treatment', 'Treatment done', v?.treatment, { textarea: true })}
+        ${fld('notes', 'Notes / next steps', v?.notes, { textarea: true })}</div>`,
+      onSubmit: async (d) => {
+        await api(v ? 'PUT' : 'POST', v ? `/api/visits/${v.id}` : `/api/patients/${pid}/visits`, d);
+        toast('Visit note saved.', 'success'); await onSaved();
+      },
+    });
+  }
+
+  // ---- doctor's notes tab
+  function tabNotes(el, id) {
+    el.innerHTML = `<div class="card"><div class="card-head"><h2>Doctor's notes</h2></div>
+      <p class="small muted" style="margin-top:0">For things to remember about this patient in general. Notes about one visit go on that visit.</p>
+      ${can('notes.write') ? `<form id="n-form" class="note-form">
+        <textarea name="body" required rows="2" placeholder="Write a note: treatment plan, things to remember…"></textarea>
+        <div class="note-form-row"><label class="check"><input type="checkbox" name="pinned"> 📌 Pin to top</label>
+          <span class="form-error"></span><button class="btn primary sm">Save note</button></div>
+      </form>` : ''}
+      <div id="nlist"></div></div>`;
+    let notes = [];
+    const mayEdit = (n) => can('notes.write') && (n.author_id === state.user.id || state.user.role === 'admin');
+    async function load() {
+      notes = await api('GET', `/api/patients/${id}/notes`);
+      $('#nlist', el).innerHTML = notes.map((n) => `<div class="note${n.pinned ? ' pinned' : ''}">
+        <div class="note-head"><div><b>${esc(n.author_name || '—')}</b> <span class="small muted">· ${fmtDateTime(n.created_at)}
+          ${n.updated_at !== n.created_at ? ` · edited ${fmtDateTime(n.updated_at)}` : ''}</span>
+          ${n.pinned ? ' <span class="badge waiting">📌 Pinned</span>' : ''}</div>
+        ${mayEdit(n) ? `<div class="nowrap"><button class="btn sm" data-npin="${n.id}">${n.pinned ? 'Unpin' : 'Pin'}</button>
+          <button class="btn sm" data-nedit="${n.id}">Edit</button> <button class="btn sm danger" data-ndel="${n.id}">Delete</button></div>` : ''}</div>
+        <div class="pre">${esc(n.body)}</div></div>`).join('') || (can('notes.write') ? '' : '<div class="small muted">No doctor\'s notes yet.</div>');
+    }
+    const form = $('#n-form', el);
+    if (form) {
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const err = $('.form-error', form); const btn = $('button', form);
+        err.textContent = ''; btn.disabled = true;
+        try {
+          await api('POST', `/api/patients/${id}/notes`, formData(form));
+          form.reset(); toast('Note saved.', 'success'); await load();
+        } catch (x) { err.textContent = x.message; }
+        finally { btn.disabled = false; }
+      };
+    }
+    $('#nlist', el).onclick = async (e) => {
+      const find = (attr) => { const b = e.target.closest(`[${attr}]`); return b && notes.find((n) => n.id === Number(b.getAttribute(attr))); };
+      const pin = find('data-npin'), ed = find('data-nedit'), del = find('data-ndel');
+      try {
+        if (pin) { await api('PUT', `/api/notes/${pin.id}`, { pinned: !pin.pinned }); await load(); }
+        if (ed) openModal({
+          title: "Edit doctor's note", wide: true,
+          body: `<label class="field"><span>Note</span><textarea name="body" required rows="8">${esc(ed.body)}</textarea></label>`,
+          onSubmit: async (d) => { await api('PUT', `/api/notes/${ed.id}`, { body: d.body }); toast('Note updated.', 'success'); await load(); },
+        });
+        if (del && confirm('Delete this note permanently?')) { await api('DELETE', `/api/notes/${del.id}`); await load(); }
+      } catch (x) { toast(x.message, 'error'); }
+    };
+    return { refresh: load };
+  }
+
+  // ------------------------------------------------------------------ appointments (shared pieces)
+  function apptTable(list) {
+    if (!list.length) return '<div class="empty">No appointments on this day.</div>';
+    const w = can('appointments.write');
+    return `<div class="table-wrap"><table class="table"><thead><tr><th>Time</th><th>Patient</th><th>Reason</th><th>Dentist</th><th>Status</th><th></th></tr></thead><tbody>
+      ${list.map((a) => `<tr><td class="nowrap">${esc(a.start_at.slice(11, 16))}</td>
+        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${medPills(a)}</td>
+        <td>${esc(a.reason || '—')}</td><td>${esc(a.dentist_name || '—')}</td>
+        <td><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span></td>
+        <td class="nowrap"><a class="btn sm primary" href="#/visit/${a.id}">Open</a>${w ? ` <button class="btn sm" data-aedit="${a.id}">Edit</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>`;
+  }
+  async function apptTableClick(e, list, reload) {
+    const ed = e.target.closest('[data-aedit]');
+    if (ed) appointmentModal({ appt: list.find((a) => a.id === Number(ed.dataset.aedit)), onSaved: reload });
+  }
+
+  async function appointmentModal({ patient = null, appt = null, checkIn = false, date = null, onSaved }) {
+    const staff = await getStaff();
+    const fixedPatient = patient || (appt && { id: appt.patient_id, first_name: appt.first_name, last_name: appt.last_name, file_no: appt.file_no });
+    const d = appt ? appt.start_at.slice(0, 10) : (date || today());
+    const t = appt ? appt.start_at.slice(11, 16) : '09:00';
+    const form = openModal({
+      title: appt ? 'Edit appointment' : checkIn ? 'Check in a patient (walk-in / arrived)' : 'Book an appointment',
+      submitLabel: checkIn ? 'Check in' : 'Save',
+      body: `<input type="hidden" name="patient_id" value="${fixedPatient ? fixedPatient.id : ''}">
+        <div style="margin-bottom:12px">${fixedPatient
+          ? `<div class="picked"><span><b>${esc(fullName(fixedPatient))}</b> <span class="small muted">${esc(fixedPatient.file_no || '')}</span></span></div>`
+          : `<label class="field"><span class="req">Patient</span><input id="pp-q" type="search" placeholder="Type name, phone or file number…" autocomplete="off"></label>
+             <div id="pp-picked"></div><div id="pp-res" class="picker-results hidden"></div>
+             <div class="small muted" style="margin-top:6px">New patient? <a href="#/patients/new" id="pp-new">Register them first</a>.</div>`}</div>
+        <div class="form-grid">
+          ${checkIn ? '' : `${fld('date', 'Date', d, { type: 'date', req: true })}${fld('time', 'Time', t, { type: 'time', req: true })}`}
+          ${fld('duration_min', 'Duration', appt ? appt.duration_min : 30, { options: [[15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '1 hour'], [90, '1.5 hours'], [120, '2 hours']] })}
+          <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, appt?.dentist_id)}</select></label>
+          ${fld('reason', 'Reason', appt?.reason, { full: true, placeholder: 'e.g. Check-up, filling, extraction, cleaning' })}
+          ${appt ? fld('status', 'Status', appt.status, { options: Object.entries(STATUS_LABEL) }) : ''}
+        </div>
+        ${appt ? '<div style="margin-top:10px"><button type="button" class="link-btn danger-text" id="a-del">Delete this appointment</button></div>' : ''}`,
+      onSubmit: async (v) => {
+        if (!v.patient_id) throw new Error('Choose a patient first.');
+        const body = { patient_id: v.patient_id, duration_min: v.duration_min, dentist_id: v.dentist_id || null, reason: v.reason };
+        if (appt && v.status) body.status = v.status;
+        if (checkIn) { body.start_at = 'now'; body.status = 'waiting'; } else body.start_at = `${v.date}T${v.time}`;
+        if (appt) await api('PUT', `/api/appointments/${appt.id}`, body);
+        else await api('POST', '/api/appointments', body);
+        toast(checkIn ? 'Patient checked in. They now appear in the waiting room on every screen.' : 'Appointment saved.', 'success');
+        if (onSaved) await onSaved();
+      },
+    });
+    const del = $('#a-del', form);
+    if (del) del.onclick = async () => {
+      if (!confirm('Delete this appointment?')) return;
+      try { await api('DELETE', `/api/appointments/${appt.id}`); closeModal(); toast('Appointment deleted.'); if (onSaved) await onSaved(); }
+      catch (x) { toast(x.message, 'error'); }
+    };
+    if (fixedPatient) return;
+    const q = $('#pp-q', form), res = $('#pp-res', form), hidden = $('[name=patient_id]', form);
+    $('#pp-new', form).onclick = () => closeModal();
+    q.addEventListener('input', debounce(async () => {
+      const term = q.value.trim();
+      if (!term) { res.classList.add('hidden'); return; }
+      try {
+        const list = await api('GET', `/api/patients?q=${encodeURIComponent(term)}&limit=15`);
+        res.classList.remove('hidden');
+        res.innerHTML = list.map((p) => `<button type="button" data-pid="${p.id}" data-name="${esc(fullName(p))}" data-file="${esc(p.file_no)}"><b>${esc(fullName(p))}</b>
+          <span class="small muted">${esc(p.file_no)} · ${esc(p.phone || 'no phone')}</span></button>`).join('') || '<div class="small muted" style="padding:8px">No match.</div>';
+      } catch (x) { toast(x.message, 'error'); }
+    }, 200));
+    res.onclick = (e) => {
+      const b = e.target.closest('[data-pid]'); if (!b) return;
+      hidden.value = b.dataset.pid;
+      $('#pp-picked', form).innerHTML = `<div class="picked" style="margin-top:8px"><span><b>${esc(b.dataset.name)}</b> <span class="small muted">${esc(b.dataset.file)}</span></span><span class="small">✓ selected</span></div>`;
+      res.classList.add('hidden'); q.value = '';
+    };
+  }
+
+  async function viewAppointments(main, m, view) {
+    main.innerHTML = `<div class="page-head"><h1>Appointments</h1><div class="actions">
+      ${can('appointments.write') ? '<button class="btn primary" id="a-new">+ Book appointment</button>' : ''}</div></div>
+      <div class="card"><div class="card-head" style="justify-content:flex-start;flex-wrap:wrap">
+        <button class="btn sm" id="d-prev">‹ Previous day</button><input type="date" id="d" style="width:auto" value="${state.apptDate}">
+        <button class="btn sm" id="d-next">Next day ›</button><button class="btn sm" id="d-today">Today</button>
+        <b id="d-label" style="margin-left:8px"></b></div><div id="alist"></div></div>`;
+    let list = [];
+    async function load() {
+      list = await api('GET', `/api/appointments?date=${state.apptDate}`);
+      $('#d', main).value = state.apptDate;
+      $('#d-label', main).textContent = new Date(`${state.apptDate}T12:00`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+      $('#alist', main).innerHTML = apptTable(list);
+    }
+    const go = (dt) => { state.apptDate = dt; load().catch((x) => toast(x.message, 'error')); };
+    $('#d', main).onchange = (e) => e.target.value && go(e.target.value);
+    $('#d-prev', main).onclick = () => go(addDays(state.apptDate, -1));
+    $('#d-next', main).onclick = () => go(addDays(state.apptDate, 1));
+    $('#d-today', main).onclick = () => go(today());
+    const nb = $('#a-new', main);
+    if (nb) nb.onclick = () => appointmentModal({ date: state.apptDate, onSaved: load });
+    $('#alist', main).onclick = (e) => apptTableClick(e, list, load);
+    view.live = ['appointment', 'patient', 'user'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ the visit screen (opened from the queue)
+  // Everything for one visit in one place: patient summary, queue step, doctor's notes, payment and photos.
+  // All of it is saved into the patient's record (Visit history).
+  async function viewVisit(main, m, view) {
+    const apptId = Number(m[1]);
+    const NEXT = { scheduled: ['waiting', '✓ Patient has arrived'], waiting: ['in_chair', '→ Call to the chair'], in_chair: ['done', '✓ Finish visit'] };
+    main.innerHTML = `<div id="v-head"></div><div class="visit-grid"><div id="v-left"></div><div id="v-right"></div></div>`;
+    let d = null; let notesDirty = false; let staff = []; let payOpen = false; let costOpen = false;
+
+    // Header: who the patient is, the warnings that matter in the chair, where the visit stands and the one next action
+    function renderHead() {
+      const a = d.appointment, p = d.patient, ag = age(p.dob);
+      const w = can('appointments.write');
+      const action = a.status === 'done' ? '<span class="saved-note">✓ This visit is finished.</span>'
+        : w && NEXT[a.status] ? `<button class="btn primary" id="v-next" data-status="${NEXT[a.status][0]}">${NEXT[a.status][1]}</button>
+          ${a.status === 'scheduled' ? '<button class="btn" data-status="no_show">No-show</button>' : ''}` : '';
+      $('#v-head', main).innerHTML = `<div class="card"><div class="patient-head">
+        <div class="avatar">${esc(initials(p))}</div>
+        <div class="info"><h1><a href="#/patients/${p.id}" title="Open the patient file">${esc(fullName(p))}</a> <span class="code small">${esc(p.file_no)}</span></h1>
+          <div class="meta"><span>${ag !== null ? `${ag} yrs` : 'Age not recorded'}${p.gender ? `, ${esc(p.gender)}` : ''}</span>
+            ${p.phone ? `<span>☎ ${esc(p.phone)}</span>` : ''}<span><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span> ${fmtAppt(a.start_at)}</span>
+            ${a.reason && !can('visits.read') ? `<span>Reason: <b>${esc(a.reason)}</b></span>` : ''}</div>
+          ${p.medications ? `<div class="small" style="margin-top:6px"><b>Medications:</b> ${esc(p.medications)}</div>` : ''}</div>
+        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${action}</div></div>
+        ${medAlert(p)}</div>`;
+    }
+
+    function renderNotes() {
+      const el = $('#v-left', main);
+      if (!can('visits.read')) { el.innerHTML = ''; return; }   // clinical notes are for dentists; the front desk sees payment & photos only
+      const v = d.visit || {};
+      const ro = !can('visits.write');
+      const dflt = v.dentist_id ?? d.appointment.dentist_id ?? (state.user.role === 'dentist' ? state.user.id : '');
+      el.innerHTML = `<form class="card" id="v-notes"><div class="card-head"><h2>Doctor's notes</h2>
+          <span class="saved-note" id="v-saved">${v.updated_at && v.updated_at !== v.created_at ? `Saved ${fmtDateTime(v.updated_at)}` : ''}</span></div>
+        <fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
+        <div class="form-grid">
+          <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, dflt)}</select></label>
+          ${fld('teeth', 'Teeth (FDI numbers)', v.teeth, { placeholder: 'e.g. 36, 37' })}
+          ${fld('complaint', 'Chief complaint', v.complaint ?? d.appointment.reason, { textarea: true, full: true })}
+          ${fld('diagnosis', 'Diagnosis / findings', v.diagnosis, { textarea: true })}
+          ${fld('treatment', 'Treatment done', v.treatment, { textarea: true })}
+          ${fld('notes', 'Notes / next steps', v.notes, { textarea: true, full: true, placeholder: 'Prescriptions, advice given, next appointment…' })}
+        </div></fieldset>
+        ${ro ? '<p class="small muted">Read only: only dentists can write notes.</p>' : `<div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:12px">
+          <span class="form-error"></span><button class="btn primary">Save notes</button></div>`}</form>`;
+      const form = $('#v-notes', el);
+      form.addEventListener('input', () => { notesDirty = true; state.dirty = true; $('#v-saved', el).textContent = 'Not saved yet'; $('#v-saved', el).style.color = 'var(--warn)'; });
+      form.onsubmit = async (e) => { e.preventDefault(); await saveNotes(); };
+    }
+    async function saveNotes() {
+      const form = $('#v-notes', main);
+      if (!form || !notesDirty) return true;
+      const err = $('.form-error', form); err.textContent = '';
+      try {
+        d.visit = await api('PUT', `/api/appointments/${apptId}/visit`, formData(form));
+        d.visit_exists = true; notesDirty = false; state.dirty = false;
+        const s = $('#v-saved', main); s.textContent = '✓ Saved to patient record'; s.style.color = '';
+        return true;
+      } catch (x) { err.textContent = x.message; return false; }
+    }
+
+    function renderRight() {
+      const el = $('#v-right', main);
+      let html = '';
+      if (can('payments.read')) {
+        const total = d.payments.reduce((s, y) => s + y.amount_cents, 0);
+        const methods = (state.pay ? state.pay.methods : []).filter((x) => x.active);
+        const collapsed = d.payments.length && !payOpen;   // already paid: keep the form out of the way until asked for
+        const acc = d.account || { balance_cents: 0, charged_cents: 0 };
+        const cw = can('charges.write');
+        html += `<div class="card"><div class="card-head"><h2>Bill &amp; payment</h2>
+          ${acc.charged_cents && acc.balance_cents <= 0 ? '<span class="badge done">Fully paid</span>' : total ? `<span class="badge done">Paid ${fmtMoney(total)} today</span>` : '<span class="badge waiting">Not paid yet</span>'}</div>
+          ${acctHtml(d.account)}
+          <div class="sub-h">Treatment cost</div>
+          ${d.charges.map((c) => `<div class="visit-pay"><span class="chg">🦷 <b>${fmtMoney(c.amount_cents)}</b> · ${esc(c.description)}
+            ${cw ? ` <button type="button" class="link-btn" data-cedit="${c.id}">edit</button>` : ''}</span></div>`).join('')
+            || (cw ? '' : '<p class="small muted" style="margin:4px 0">The dentist enters the cost of the treatment.</p>')}
+          ${cw && d.charges.length && !costOpen ? '<button type="button" class="link-btn" id="v-cost-more">+ Add another cost</button>' : ''}
+          ${cw ? `<form id="v-charge" class="charge-form${d.charges.length && !costOpen ? ' hidden' : ''}">
+            <input name="description" required maxlength="300" placeholder="Treatment, e.g. Root canal 36" value="${d.charges.length ? '' : esc((d.visit && d.visit.treatment) || d.appointment.reason || '')}">
+            <input name="amount" required inputmode="decimal" placeholder="Cost${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}" style="max-width:140px">
+            <button class="btn">Save cost</button><span class="form-error"></span></form>` : ''}
+          <div class="sub-h">Payments${acc.balance_cents > 0 ? ` <span class="small muted">· part payments are fine</span>` : ''}</div>
+          ${d.payments.map((y) => `<div class="visit-pay"><span>💳 <b>${fmtMoney(y.amount_cents)}</b> · ${esc(y.method_name)}${y.description ? ` · ${esc(y.description)}` : ''}
+            ${y.reference ? `<span class="small muted">· ${esc(y.reference)}</span>` : ''}</span></div>`).join('')}
+          ${can('payments.write') && collapsed ? '<button type="button" class="link-btn" id="v-pay-more">+ Add another payment</button>' : ''}
+          ${can('payments.write') ? `<form id="v-pay" class="form-grid${collapsed ? ' hidden' : ''}" style="margin-top:8px">
+            <label class="field"><span class="req">Amount paid${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}</span><input name="amount" required inputmode="decimal" placeholder="${acc.balance_cents > 0 ? `Balance is ${(acc.balance_cents / 100).toFixed(2)}` : 'e.g. 1500'}"></label>
+            ${fld('reference', 'Receipt / transaction no.', '', { placeholder: 'optional' })}
+            <div class="full"><div class="lbl req">Paid by</div><div class="pay-options">${methods.map((x, i) => `<label class="chip-radio"><input type="radio" name="method_id" value="${x.id}" required ${i === 0 ? 'checked' : ''}><span>${esc(x.name)}</span></label>`).join('')}</div></div>
+            ${fld('description', 'For', (d.visit && d.visit.treatment) || d.appointment.reason || '', { full: true, placeholder: 'e.g. Filling 36' })}
+            <div class="full" style="display:flex;gap:8px;justify-content:flex-end;align-items:center"><span class="form-error"></span>
+              <button class="btn primary">Save payment</button></div></form>`
+          : (d.payments.length ? '' : '<p class="small muted">The front desk records the amount paid here.</p>')}</div>`;
+      }
+      if (can('images.read')) {
+        html += `<div class="card"><div class="card-head"><h2>Photos &amp; X-rays</h2></div>
+          ${can('images.write') ? `<div class="dropzone" id="dz" style="padding:12px"><div class="btns" style="margin-top:0;align-items:end">
+            <button type="button" class="btn primary" id="take">📷 Take photo</button><button type="button" class="btn" id="choose">Choose files…</button>
+            <select name="u-cat" style="width:auto" title="Type of image">${IMAGE_CATEGORIES.map((c) => `<option ${c === 'Intraoral photo' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
+            <input type="file" id="f-take" accept="image/*" capture="environment" hidden><input type="file" id="f-choose" accept="image/*,application/pdf" multiple hidden>
+            <div id="u-status"></div></div>` : ''}
+          <div class="visit-photos" id="v-photos">${d.images.map((img, i) => `<div class="mini-thumb" data-idx="${i}">${img.mime === 'application/pdf' ? 'PDF' : `<img src="/api/images/${img.id}/file" alt="">`}</div>`).join('')
+            || '<span class="small muted">No photos for this visit.</span>'}</div></div>`;
+      }
+      el.innerHTML = html;
+      const more = $('#v-pay-more', el);
+      if (more) more.onclick = () => { payOpen = true; more.remove(); $('#v-pay', el).classList.remove('hidden'); $('#v-pay [name=amount]', el).focus(); };
+      const cf = $('#v-charge', el);
+      if (cf) cf.onsubmit = async (e) => {
+        e.preventDefault();
+        const err = $('.form-error', cf); err.textContent = '';
+        try {
+          await api('POST', '/api/charges', { ...formData(cf), patient_id: d.patient.id, appointment_id: apptId });
+          cf.reset(); costOpen = false;
+          toast('Treatment cost saved.', 'success'); await refresh(true);
+        } catch (x) { err.textContent = x.message; }
+      };
+      const cmore = $('#v-cost-more', el);
+      if (cmore) cmore.onclick = () => { costOpen = true; cmore.remove(); cf.classList.remove('hidden'); cf.description.focus(); };
+      el.onclick = (e) => {
+        const ce = e.target.closest('[data-cedit]');
+        if (ce) chargeModal({ charge: d.charges.find((c) => c.id === Number(ce.dataset.cedit)), onSaved: () => refresh(true) });
+      };
+      const pf = $('#v-pay', el);
+      if (pf) pf.onsubmit = async (e) => {
+        e.preventDefault();
+        const err = $('.form-error', pf); err.textContent = '';
+        const btn = $('button', pf); btn.disabled = true;
+        try {
+          await api('POST', '/api/payments', { ...formData(pf), patient_id: d.patient.id, appointment_id: apptId, paid_on: today() });
+          pf.reset(); payOpen = false;   // empty and fold the form so the same payment isn't entered twice
+          toast('Payment saved to the patient record.', 'success'); await refresh(true);
+        } catch (x) { err.textContent = x.message; btn.disabled = false; }
+      };
+      if (can('images.write') && $('#dz', el)) {
+        wireDropzone(el, async (files) => {
+          const ok = await uploadMany(files, `/api/patients/${d.patient.id}/images`, () => ({
+            'X-Appointment-Id': String(apptId), 'X-Category': $('[name=u-cat]', el).value,
+          }), $('#u-status', el));
+          if (ok) toast(`${ok} photo${ok > 1 ? 's' : ''} saved to the patient record.`, 'success');
+          await refresh(true);
+        });
+      }
+      const ph = $('#v-photos', el);
+      if (ph) ph.onclick = (e) => {
+        const t = e.target.closest('.mini-thumb'); if (!t) return;
+        openLightbox(d.images, Number(t.dataset.idx), () => refresh(true), {
+          fileUrl: (img) => `/api/images/${img.id}/file`,
+          title: (img) => `${esc(img.category || 'Image')}${img.tooth ? ` · tooth/area ${esc(img.tooth)}` : ''}`,
+          who: () => `${esc(fullName(d.patient))} (${esc(d.patient.file_no)})`, canEdit: false, canDelete: can('images.delete'), noun: 'image', remove: (img) => api('DELETE', `/api/images/${img.id}`),
+        });
+      };
+    }
+
+    // Live updates refresh the header, payment and photos; the notes form is only redrawn when nobody is typing in it
+    async function refresh(keepNotes) {
+      try { d = await api('GET', `/api/appointments/${apptId}/visit`); }
+      catch (x) { main.innerHTML = `<div class="card"><h2>This visit is no longer available</h2><p class="muted">${esc(x.message)}</p><a class="btn" href="#/dashboard">Back to the queue</a></div>`; view.refresh = null; return; }
+      renderHead();
+      if (!keepNotes && !notesDirty) renderNotes();
+      // keep a half-typed payment while other things update
+      const pf = $('#v-pay', main); const draft = pf ? formData(pf) : null;
+      const cf = $('#v-charge', main); const cdraft = cf && cf.amount.value ? formData(cf) : null;
+      renderRight();
+      const cf2 = $('#v-charge', main);
+      if (cdraft && cf2) { cf2.description.value = cdraft.description; cf2.amount.value = cdraft.amount; }
+      const pf2 = $('#v-pay', main);
+      if (draft && pf2 && (draft.amount || draft.reference)) for (const [k, v] of Object.entries(draft)) {
+        const f = pf2.elements[k]; if (!f) continue;
+        if (f instanceof RadioNodeList) [...f].forEach((r) => { r.checked = r.value === v; }); else f.value = v;
+      }
+    }
+    main.addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-status]');
+      if (!b || !b.closest('#v-head')) return;
+      if (b.dataset.status === 'done' && !(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
+      if (b.dataset.status === 'done' && can('payments.read') && !d.payments.length) {
+        const bal = d.account ? d.account.balance_cents : 0;
+        const msg = bal > 0 ? `No payment was recorded today. The patient still owes ${fmtMoney(bal)}.\nFinish anyway?`
+          : !d.charges.length ? 'No treatment cost or payment has been recorded for this visit. Finish anyway?' : null;
+        if (msg && !confirm(msg)) return;
+      }
+      b.disabled = true;
+      try {
+        await api('PUT', `/api/appointments/${apptId}`, { status: b.dataset.status });
+        if (b.dataset.status === 'done') toast('Visit finished. Everything is saved in the patient record.', 'success');
+        await refresh(true);
+      } catch (x) { toast(x.message, 'error'); b.disabled = false; }
+    });
+
+    [staff] = await Promise.all([getStaff(), can('payments.read') ? getPaySettings() : null]);
+    await refresh(false);
+    view.live = ['appointment', 'visit', 'payment', 'charge', 'image', 'patient', 'payment-options'];
+    view.filter = (ev) => ev.type === 'payment-options' || ev.id === apptId || ev.patient_id === (d && d.patient.id);
+    view.handlesDirty = true;   // refresh payments/photos even while the dentist is typing notes
+    view.refresh = () => refresh(false);
+  }
+
+  // ------------------------------------------------------------------ payments
+  async function getPaySettings() {
+    if (!state.pay) state.pay = await api('GET', '/api/payment-settings');
+    return state.pay;
+  }
+  const fmtMoney = (cents) => `${state.pay && state.pay.currency ? `${state.pay.currency} ` : ''}${(cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  // Record a new payment (patient given or picked), or correct an existing one (admin)
+  async function paymentModal({ patient = null, payment = null, balance = 0, onSaved }) {
+    const ps = await getPaySettings();
+    const fixed = patient || (payment && { id: payment.patient_id, first_name: payment.first_name, last_name: payment.last_name, file_no: payment.file_no });
+    // Hidden options stay selectable only on a payment that already uses them
+    const methods = ps.methods.filter((m) => m.active || (payment && m.id === payment.method_id));
+    const form = openModal({
+      title: payment ? 'Correct payment' : 'Record a payment', submitLabel: payment ? 'Save correction' : 'Save payment',
+      body: `<input type="hidden" name="patient_id" value="${fixed ? fixed.id : ''}">
+        <div style="margin-bottom:12px">${fixed
+          ? `<div class="picked"><span><b>${esc(fullName(fixed))}</b> <span class="small muted">${esc(fixed.file_no || '')}</span></span></div>`
+          : `<label class="field"><span class="req">Patient</span><input id="pp-q" type="search" placeholder="Type name, phone or file number…" autocomplete="off"></label>
+             <div id="pp-picked"></div><div id="pp-res" class="picker-results hidden"></div>`}</div>
+        ${!payment && balance > 0 ? `<p class="owe-chip" style="margin:0 0 12px">Balance remaining: ${fmtMoney(balance)}. Part payments are fine.</p>` : ''}
+        <div class="form-grid">
+          <label class="field"><span class="req">Amount paid${ps.currency ? ` (${esc(ps.currency)})` : ''}</span>
+            <input name="amount" required inputmode="decimal" placeholder="e.g. 1500" value="${payment ? (payment.amount_cents / 100).toFixed(2) : ''}"></label>
+          ${fld('paid_on', 'Date paid', payment ? payment.paid_on : today(), { type: 'date', req: true, max: today() })}
+          <div class="full"><div class="lbl req">Paid by</div><div class="pay-options">${methods.map((m, i) => `<label class="chip-radio">
+            <input type="radio" name="method_id" value="${m.id}" required ${(payment ? m.id === payment.method_id : i === 0) ? 'checked' : ''}><span>${esc(m.name)}</span></label>`).join('')
+            || '<span class="small muted">No payment options are set up. An administrator can add them on the Payments page.</span>'}</div></div>
+          ${fld('description', 'For (treatment / service)', payment?.description, { placeholder: 'e.g. Filling 36, consultation, cleaning' })}
+          ${fld('reference', 'Receipt / transaction no.', payment?.reference, { placeholder: 'optional' })}
+        </div>`,
+      onSubmit: async (d) => {
+        if (!d.patient_id) throw new Error('Choose a patient first.');
+        if (payment) await api('PUT', `/api/payments/${payment.id}`, d);
+        else await api('POST', '/api/payments', d);
+        toast(payment ? 'Payment corrected.' : 'Payment recorded.', 'success');
+        if (onSaved) await onSaved();
+      },
+    });
+    if (fixed) return;
+    const q = $('#pp-q', form), res = $('#pp-res', form);
+    q.addEventListener('input', debounce(async () => {
+      const term = q.value.trim();
+      if (!term) { res.classList.add('hidden'); return; }
+      try {
+        const list = await api('GET', `/api/patients?q=${encodeURIComponent(term)}&limit=15`);
+        res.classList.remove('hidden');
+        res.innerHTML = list.map((p) => `<button type="button" data-pid="${p.id}" data-name="${esc(fullName(p))}" data-file="${esc(p.file_no)}"><b>${esc(fullName(p))}</b>
+          <span class="small muted">${esc(p.file_no)} · ${esc(p.phone || 'no phone')}</span></button>`).join('') || '<div class="small muted" style="padding:8px">No match.</div>';
+      } catch (x) { toast(x.message, 'error'); }
+    }, 200));
+    res.onclick = (e) => {
+      const b = e.target.closest('[data-pid]'); if (!b) return;
+      $('[name=patient_id]', form).value = b.dataset.pid;
+      $('#pp-picked', form).innerHTML = `<div class="picked" style="margin-top:8px"><span><b>${esc(b.dataset.name)}</b> <span class="small muted">${esc(b.dataset.file)}</span></span><span class="small">✓ selected</span></div>`;
+      res.classList.add('hidden'); q.value = '';
+    };
+  }
+
+  // Add or correct a treatment cost (dentist / admin only)
+  async function chargeModal({ patient = null, charge = null, onSaved }) {
+    const ps = await getPaySettings();
+    const who = patient || { first_name: charge.first_name, last_name: charge.last_name, file_no: charge.file_no };
+    const form = openModal({
+      title: charge ? 'Correct treatment cost' : 'Add a treatment cost', submitLabel: 'Save cost',
+      body: `<div class="picked" style="margin-bottom:12px"><span><b>${esc(fullName(who))}</b> <span class="small muted">${esc(who.file_no || '')}</span></span></div>
+        <div class="form-grid">
+          ${fld('description', 'Treatment / service', charge?.description, { req: true, full: true, placeholder: 'e.g. Braces (full treatment), crown 21' })}
+          <label class="field"><span class="req">Cost${ps.currency ? ` (${esc(ps.currency)})` : ''}</span>
+            <input name="amount" required inputmode="decimal" placeholder="e.g. 60000" value="${charge ? (charge.amount_cents / 100).toFixed(2) : ''}"></label>
+        </div>
+        <p class="small muted">The patient can pay this in parts; each payment lowers the balance.</p>
+        ${charge ? '<button type="button" class="link-btn danger-text" id="c-del">Delete this cost</button>' : ''}`,
+      onSubmit: async (d) => {
+        if (charge) await api('PUT', `/api/charges/${charge.id}`, d);
+        else await api('POST', '/api/charges', { ...d, patient_id: patient.id });
+        toast('Treatment cost saved.', 'success');
+        if (onSaved) await onSaved();
+      },
+    });
+    const del = $('#c-del', form);
+    if (del) del.onclick = async () => {
+      if (!confirm(`Delete the cost of ${fmtMoney(charge.amount_cents)} for "${charge.description}"?`)) return;
+      try { await api('DELETE', `/api/charges/${charge.id}`); closeModal(); toast('Cost deleted.'); if (onSaved) await onSaved(); }
+      catch (x) { toast(x.message, 'error'); }
+    };
+  }
+
+  function paymentsTable(list, showPatient) {
+    if (!list.length) return '<div class="empty">No payments.</div>';
+    const ed = can('payments.edit');
+    return `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th>${showPatient ? '<th>Patient</th>' : ''}<th class="num">Amount</th><th>Paid by</th>
+      <th>For</th><th>Receipt / ref.</th><th>Received by</th>${ed ? '<th></th>' : ''}</tr></thead><tbody>
+      ${list.map((y) => `<tr><td class="nowrap">${fmtDate(y.paid_on)}</td>
+        ${showPatient ? `<td><a href="#/patients/${y.patient_id}"><b>${esc(fullName(y))}</b></a> <span class="small muted nowrap">${esc(y.file_no)}</span></td>` : ''}
+        <td class="num nowrap"><b>${fmtMoney(y.amount_cents)}</b></td><td><span class="badge">${esc(y.method_name)}</span></td>
+        <td>${esc(y.description || '—')}</td><td class="small">${esc(y.reference || '—')}</td><td class="small">${esc(y.received_by_name || '—')}</td>
+        ${ed ? `<td class="nowrap"><button class="btn sm" data-yedit="${y.id}">Correct</button> <button class="btn sm danger" data-ydel="${y.id}">✕</button></td>` : ''}</tr>`).join('')}
+      </tbody></table></div>`;
+  }
+  async function paymentsTableClick(e, list, reload) {
+    const ed = e.target.closest('[data-yedit]');
+    if (ed) paymentModal({ payment: list.find((y) => y.id === Number(ed.dataset.yedit)), onSaved: reload });
+    const del = e.target.closest('[data-ydel]');
+    if (del) {
+      const y = list.find((x) => x.id === Number(del.dataset.ydel));
+      if (!confirm(`Delete the payment of ${fmtMoney(y.amount_cents)} from ${fullName(y)} on ${fmtDate(y.paid_on)}?\nThis is recorded in the activity log.`)) return;
+      try { await api('DELETE', `/api/payments/${y.id}`); toast('Payment deleted.'); await reload(); } catch (x) { toast(x.message, 'error'); }
+    }
+  }
+  const totalsHtml = (r, label) => `<div class="pay-totals"><div class="stat"><div class="v">${fmtMoney(r.total_cents)}</div><div class="l">${esc(label)} · ${r.payments.length} payment${r.payments.length === 1 ? '' : 's'}</div></div>
+    ${r.by_method.map((m) => `<div class="stat small-stat"><div class="v">${fmtMoney(m.cents)}</div><div class="l">${esc(m.name)}</div></div>`).join('')}</div>`;
+
+  // ---- main menu: Payments page (+ editable payment options for the admin)
+  async function viewPayments(main, m, view) {
+    const range = state.payRange || (state.payRange = { from: today(), to: today() });
+    const monthStart = () => `${today().slice(0, 8)}01`;
+    main.innerHTML = `<div class="page-head"><div><h1>Payments</h1><div class="muted">Money received from patients. Payments are entered on the patient's visit.</div></div></div>
+      <div class="card"><div class="card-head" style="justify-content:flex-start;flex-wrap:wrap">
+        <label class="small muted">From <input type="date" id="y-from" style="width:auto"></label>
+        <label class="small muted">to <input type="date" id="y-to" style="width:auto"></label>
+        <button class="btn sm" data-range="today">Today</button><button class="btn sm" data-range="yesterday">Yesterday</button>
+        <button class="btn sm" data-range="month">This month</button></div>
+        <div id="ytotals"></div><div id="ylist"></div></div>
+      <div class="card"><div class="card-head"><h2>Balances still owed</h2></div><div id="ybal"></div></div>
+      ${can('payments.options') ? `<div class="card" id="y-options"><div class="card-head"><h2>Payment options</h2></div>
+        <p class="small muted" style="margin-top:0">These are the choices shown under <b>Paid by</b> when a payment is recorded.
+          Renaming an option also renames it on past payments. An option that has been used can't be deleted, but you can hide it.</p>
+        <div id="y-methods"></div>
+        <form id="y-add-method" style="display:flex;gap:8px;margin-top:12px;max-width:480px">
+          <input name="name" placeholder="New option, e.g. M-Pesa, Visa, NHIF…" required maxlength="60"><button class="btn primary">Add option</button></form>
+        <form id="y-currency" style="display:flex;gap:8px;align-items:end;margin-top:18px;max-width:480px">
+          <label class="field" style="flex:1"><span>Currency shown before amounts</span><input name="currency" maxlength="10" placeholder="e.g. KES, USD, $, €"></label>
+          <button class="btn">Save currency</button></form></div>` : ''}`;
+    let list = [];
+    async function load() {
+      const ps = await getPaySettings();
+      $('#y-from', main).value = range.from; $('#y-to', main).value = range.to;
+      const r = await api('GET', `/api/payments?from=${range.from}&to=${range.to}`);
+      list = r.payments;
+      const label = range.from === range.to ? (range.from === today() ? 'Received today' : `Received on ${fmtDate(range.from)}`) : `Received ${fmtDate(range.from)} – ${fmtDate(range.to)}`;
+      $('#ytotals', main).innerHTML = totalsHtml(r, label);
+      $('#ylist', main).innerHTML = paymentsTable(list, true);
+      const bals = await api('GET', '/api/balances');
+      $('#ybal', main).innerHTML = bals.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Patient</th><th>Phone</th><th class="num">Total cost</th><th class="num">Paid</th><th class="num">Balance</th><th>Last paid</th></tr></thead><tbody>
+        ${bals.map((b) => `<tr><td><a href="#/patients/${b.id}"><b>${esc(fullName(b))}</b></a> <span class="small muted nowrap">${esc(b.file_no)}</span></td>
+          <td class="nowrap">${esc(b.phone || '—')}</td><td class="num nowrap">${fmtMoney(b.charged_cents)}</td><td class="num nowrap">${fmtMoney(b.paid_cents)}</td>
+          <td class="num nowrap owe-text"><b>${fmtMoney(b.balance_cents)}</b></td><td class="nowrap">${fmtDate(b.last_paid)}</td></tr>`).join('')}</tbody></table></div>
+        <p class="small muted">Total owed: <b>${fmtMoney(bals.reduce((s, b) => s + b.balance_cents, 0))}</b> by ${bals.length} patient${bals.length === 1 ? '' : 's'}.</p>`
+        : '<div class="empty">Nobody owes anything. 🎉</div>';
+      if (can('payments.options')) {
+        $('#y-methods', main).innerHTML = `<table class="table"><thead><tr><th>Option</th><th>Shown?</th><th>Used</th><th></th></tr></thead><tbody>
+          ${ps.methods.map((x, i) => `<tr><td><b>${esc(x.name)}</b></td>
+            <td>${x.active ? '<span class="badge done">Shown</span>' : '<span class="badge cancelled">Hidden</span>'}</td>
+            <td class="small">${x.used} payment${x.used === 1 ? '' : 's'}</td>
+            <td class="nowrap"><button class="btn sm" data-mup="${x.id}" ${i === 0 ? 'disabled' : ''} title="Move up">↑</button>
+              <button class="btn sm" data-mdown="${x.id}" ${i === ps.methods.length - 1 ? 'disabled' : ''} title="Move down">↓</button>
+              <button class="btn sm" data-mrename="${x.id}">Rename</button>
+              <button class="btn sm" data-mtoggle="${x.id}">${x.active ? 'Hide' : 'Show'}</button>
+              ${x.used ? '' : `<button class="btn sm danger" data-mdel="${x.id}">Delete</button>`}</td></tr>`).join('')}</tbody></table>`;
+        const cur = $('#y-currency [name=currency]', main);
+        if (document.activeElement !== cur) cur.value = ps.currency || '';
+      }
+    }
+    const reload = () => load().catch((x) => toast(x.message, 'error'));
+    const setRange = (from, to) => { range.from = from; range.to = to < from ? from : to; reload(); };
+    $('#y-from', main).onchange = (e) => e.target.value && setRange(e.target.value, range.to);
+    $('#y-to', main).onchange = (e) => e.target.value && setRange(range.from, e.target.value);
+    main.addEventListener('click', async (e) => {
+      const rb = e.target.closest('[data-range]');
+      if (rb) {
+        const k = rb.dataset.range;
+        if (k === 'today') setRange(today(), today());
+        if (k === 'yesterday') { const y = addDays(today(), -1); setRange(y, y); }
+        if (k === 'month') setRange(monthStart(), today());
+        return;
+      }
+      if (e.target.closest('#ylist')) return paymentsTableClick(e, list, load);
+      const methods = state.pay ? state.pay.methods : [];
+      const pick = (attr) => { const b = e.target.closest(`[${attr}]`); return b && methods.find((x) => x.id === Number(b.getAttribute(attr))); };
+      const save = async (id, body) => { state.pay = null; await api('PUT', `/api/payment-methods/${id}`, body); await load(); };
+      try {
+        const up = pick('data-mup'), down = pick('data-mdown'), ren = pick('data-mrename'), tog = pick('data-mtoggle'), del = pick('data-mdel');
+        if (up || down) {   // swap positions with the neighbour, then renumber all
+          const arr = [...methods]; const i = arr.indexOf(up || down); const j = up ? i - 1 : i + 1;
+          [arr[i], arr[j]] = [arr[j], arr[i]];
+          state.pay = null;
+          for (let k = 0; k < arr.length; k++) if (arr[k].sort !== k) await api('PUT', `/api/payment-methods/${arr[k].id}`, { sort: k });
+          await load();
+        }
+        if (ren) {
+          const name = prompt(`Rename "${ren.name}" to:`, ren.name);
+          if (name && name.trim() && name.trim() !== ren.name) { await save(ren.id, { name: name.trim() }); toast('Option renamed.', 'success'); }
+        }
+        if (tog) await save(tog.id, { active: !tog.active });
+        if (del && confirm(`Delete the payment option "${del.name}"?`)) { state.pay = null; await api('DELETE', `/api/payment-methods/${del.id}`); await load(); }
+      } catch (x) { toast(x.message, 'error'); state.pay = null; reload(); }
+    });
+    if (can('payments.options')) {
+      const addF = $('#y-add-method', main);
+      addF.onsubmit = async (e) => {
+        e.preventDefault();
+        try { state.pay = null; await api('POST', '/api/payment-methods', { name: addF.name.value }); addF.reset(); toast('Option added.', 'success'); await load(); }
+        catch (x) { toast(x.message, 'error'); }
+      };
+      const curF = $('#y-currency', main);
+      curF.onsubmit = async (e) => {
+        e.preventDefault();
+        try { state.pay = null; await api('PUT', '/api/payment-settings', { currency: curF.currency.value }); toast('Currency saved.', 'success'); await load(); }
+        catch (x) { toast(x.message, 'error'); }
+      };
+    }
+    view.live = ['payment', 'charge', 'payment-options', 'patient'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ old records archive (main menu)
+  const RECORD_TYPES = ['Old patient card', 'Treatment record', 'Old X-ray (photo of film)', 'Medical history form', 'Consent form',
+    'Referral letter', 'Lab report', 'Prescription', 'Other'];
+
+  // Chooses who a record belongs to: a registered patient, or just the name written on the paper
+  const patientChooserHtml = () => `<input type="hidden" name="patient_id"><div class="pc-chosen"></div>
+    <div class="pc-search"><input class="pc-q" type="search" placeholder="Search registered patients: name, phone or file no.…" autocomplete="off">
+      <div class="pc-res picker-results hidden"></div>
+      <label class="field" style="margin-top:8px"><span>…or, if this person is not registered, the name written on the record</span>
+      <input name="patient_name" placeholder="e.g. John Mwangi" maxlength="200"></label></div>`;
+  function wirePatientChooser(root, initial) {
+    const hidden = $('[name=patient_id]', root), chosen = $('.pc-chosen', root), search = $('.pc-search', root);
+    const q = $('.pc-q', root), res = $('.pc-res', root), nameInp = $('[name=patient_name]', root);
+    function set(p) {
+      hidden.value = p ? p.id : '';
+      chosen.innerHTML = p ? `<div class="picked"><span>✓ <b>${esc(fullName(p))}</b> <span class="small muted">${esc(p.file_no || '')}</span></span>
+        <button type="button" class="btn sm" data-clear>Change</button></div>` : '';
+      search.classList.toggle('hidden', !!p);
+      if (p) nameInp.value = '';
+    }
+    chosen.onclick = (e) => { if (e.target.closest('[data-clear]')) { set(null); q.focus(); } };
+    q.addEventListener('input', debounce(async () => {
+      const term = q.value.trim();
+      if (!term) { res.classList.add('hidden'); return; }
+      try {
+        const list = await api('GET', `/api/patients?q=${encodeURIComponent(term)}&limit=15`);
+        res.classList.remove('hidden');
+        res.innerHTML = list.map((p) => `<button type="button" data-pid="${p.id}" data-first="${esc(p.first_name)}" data-last="${esc(p.last_name)}" data-file="${esc(p.file_no)}">
+          <b>${esc(fullName(p))}</b> <span class="small muted">${esc(p.file_no)} · ${esc(p.phone || 'no phone')}</span></button>`).join('')
+          || '<div class="small muted" style="padding:8px">No registered patient matches. Type the name in the box below instead.</div>';
+      } catch (x) { toast(x.message, 'error'); }
+    }, 200));
+    res.onclick = (e) => {
+      const b = e.target.closest('[data-pid]'); if (!b) return;
+      set({ id: b.dataset.pid, first_name: b.dataset.first, last_name: b.dataset.last, file_no: b.dataset.file });
+      res.classList.add('hidden'); q.value = '';
+    };
+    set(initial && initial.id ? initial : null);
+    if (initial && !initial.id && initial.patient_name) nameInp.value = initial.patient_name;
+    return () => ({ patient_id: hidden.value, patient_name: nameInp.value.trim() });
+  }
+  const recordOwnerName = (r) => (r.patient_id ? fullName(r) : r.patient_name);
+
+  async function viewRecords(main, m, view) {
+    const pid = m[1] ? Number(m[1]) : null;
+    const patient = pid ? await api('GET', `/api/patients/${pid}`) : null;
+    main.innerHTML = `<div class="page-head"><div><h1>🗂 Old records</h1>
+        <div class="muted">Scans and photos of patients' old paper files${can('records.write') ? '' : ' (only an administrator can upload)'}.</div></div></div>
+      ${patient ? `<div class="filter-banner"><span>Showing the old records of <b>${esc(fullName(patient))}</b> <span class="code small">${esc(patient.file_no)}</span></span>
+        <span><a class="btn sm" href="#/patients/${pid}">Open patient file</a> <a class="btn sm" href="#/records">Show all records</a></span></div>` : ''}
+      ${can('records.write') ? `<div class="card"><div class="dropzone" id="dz" style="text-align:left">
+        <h2 style="margin-bottom:4px">Upload old paper records</h2>
+        <div class="small muted">Photograph or scan each page (one picture per page, flat and in good light). Select all the pages of a document at once. They are kept in page order.</div>
+        <div class="form-grid" style="margin-top:14px">
+          <div class="full"><div class="lbl req">Whose record is it?</div>${patientChooserHtml()}</div>
+          ${fld('u-cat', 'Document type', 'Old patient card', { options: RECORD_TYPES })}
+          ${fld('u-date', 'Date of the original record', '', { type: 'date', max: today() })}
+          ${fld('u-cap', 'Description', '', { full: true, placeholder: 'e.g. Treatment card from previous clinic, 2015–2019' })}
+        </div>
+        <div class="btns"><button type="button" class="btn primary" id="take">📷 Photograph a page</button>
+          <button type="button" class="btn" id="choose">Choose files…</button>
+          <span class="small muted" style="align-self:center">or drag the pictures into this box</span></div>
+        <input type="file" id="f-take" accept="image/*" capture="environment" hidden>
+        <input type="file" id="f-choose" accept="image/*,application/pdf" multiple hidden>
+        <div id="u-status"></div></div></div>` : ''}
+      <div class="card"><div class="card-head" style="flex-wrap:wrap;justify-content:flex-start">
+        ${patient ? '' : '<input id="rq" type="search" placeholder="Search by patient name, file number or description…" style="flex:1;min-width:240px">'}
+        <select id="rtype" style="width:auto"><option value="">All document types</option>${RECORD_TYPES.map((t) => `<option>${esc(t)}</option>`).join('')}</select>
+        ${patient ? '' : '<label class="check"><input type="checkbox" id="runl"> Only records not linked to a registered patient</label>'}
+      </div><div id="rlist"></div></div>`;
+
+    let records = []; let groups = []; const f = { q: '', type: '', unlinked: false };
+    const viewer = {
+      fileUrl: (r) => `/api/records/${r.id}/file`,
+      title: (r) => `${esc(r.category || 'Record')} · ${esc(recordOwnerName(r))}${r.record_date ? ` · dated ${fmtDate(r.record_date)}` : ''}`,
+      canEdit: can('records.write'), canDelete: can('records.write'), noun: 'record page',
+      editModal: (r, saved) => {
+        const form = openModal({
+          title: 'Old record details', wide: true,
+          body: `<div class="lbl req">Whose record is it?</div>${patientChooserHtml()}
+            <div class="form-grid" style="margin-top:12px">${fld('category', 'Document type', r.category, { options: RECORD_TYPES })}
+            ${fld('record_date', 'Date of the original record', r.record_date, { type: 'date', max: today() })}
+            ${fld('caption', 'Description', r.caption, { full: true })}</div>`,
+          onSubmit: async (d) => {
+            if (!d.patient_id && !d.patient_name.trim()) throw new Error('Choose a registered patient or type the name written on the record.');
+            saved(await api('PUT', `/api/records/${r.id}`, d));
+          },
+        });
+        wirePatientChooser(form, r.patient_id ? { id: r.patient_id, first_name: r.first_name, last_name: r.last_name, file_no: r.file_no } : { patient_name: r.patient_name });
+      },
+      remove: (r) => api('DELETE', `/api/records/${r.id}`),
+    };
+
+    if (can('records.write')) {
+      const dz = $('#dz', main);
+      const who = wirePatientChooser(dz, patient);
+      wireDropzone(main, async (files) => {
+        const w = who();
+        if (!w.patient_id && !w.patient_name) { toast('First choose whose record this is: pick a registered patient or type the name on the record.', 'error'); return; }
+        // Pages of one document are usually named in order (IMG_001, IMG_002…)
+        files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        const cap = $('[name=u-cap]', dz).value.trim();
+        const ok = await uploadMany(files, '/api/records', (i, n) => ({
+          'X-Patient-Id': w.patient_id, 'X-Patient-Name': w.patient_id ? '' : w.patient_name,
+          'X-Category': $('[name=u-cat]', dz).value, 'X-Record-Date': $('[name=u-date]', dz).value,
+          'X-Caption': n > 1 ? `${cap ? `${cap} – ` : ''}page ${i + 1} of ${n}` : cap,
+        }), $('#u-status', dz));
+        if (ok) {
+          $('#u-status', dz).innerHTML = `<div class="small" style="margin-top:10px;color:var(--ok)">✓ ${ok} page${ok > 1 ? 's' : ''} saved for ${esc(w.patient_id ? $('.pc-chosen b', dz).textContent : w.patient_name)}.</div>`;
+          $('[name=u-cap]', dz).value = '';
+        }
+        await load();
+      });
+    }
+
+    function draw() {
+      const shown = records.filter((r) => !f.type || r.category === f.type);
+      groups = [];
+      for (const r of shown) {
+        const key = r.patient_id ? `p${r.patient_id}` : `n${(r.patient_name || '').toLowerCase()}`;
+        if (!groups.length || groups[groups.length - 1].key !== key) groups.push({ key, first: r, items: [] });
+        groups[groups.length - 1].items.push(r);
+      }
+      $('#rlist', main).innerHTML = groups.map((g, gi) => {
+        const r = g.first;
+        const head = r.patient_id
+          ? `<a href="#/patients/${r.patient_id}"><b>${esc(fullName(r))}</b></a> <span class="code small">${esc(r.file_no)}</span>`
+          : `<b>${esc(r.patient_name)}</b> <span class="badge waiting">Not linked to a registered patient</span>`;
+        return `<div class="record-group"><div class="date-group">${head} <span class="small muted">· ${g.items.length} page${g.items.length > 1 ? 's' : ''}</span></div>
+          <div class="gallery" data-g="${gi}">${g.items.map((x, i) => thumbHtml(x, i, viewer.fileUrl(x), esc(x.category || 'Record'),
+          `<span class="muted">${x.record_date ? fmtDate(x.record_date) : 'Date unknown'}</span>${x.caption ? `<br>${esc(x.caption)}` : ''}`, 'doc')).join('')}</div></div>`;
+      }).join('') || `<div class="empty">${records.length || f.q || f.unlinked ? 'No old records match.' : 'No old records uploaded yet.'}</div>`;
+    }
+    $('#rlist', main).onclick = (e) => {
+      const t = e.target.closest('.thumb'); if (!t) return;
+      const g = groups[Number(t.closest('[data-g]').dataset.g)];
+      openLightbox(g.items, Number(t.dataset.idx), load, viewer);
+    };
+    async function load() {
+      const qs = new URLSearchParams({ q: f.q });
+      if (pid) qs.set('patient_id', pid);
+      if (f.unlinked) qs.set('unlinked', '1');
+      records = await api('GET', `/api/records?${qs}`);
+      draw();
+    }
+    const rq = $('#rq', main), runl = $('#runl', main);
+    if (rq) rq.addEventListener('input', debounce(() => { f.q = rq.value.trim(); load().catch((x) => toast(x.message, 'error')); }, 250));
+    if (runl) runl.onchange = () => { f.unlinked = runl.checked; load().catch((x) => toast(x.message, 'error')); };
+    $('#rtype', main).onchange = (e) => { f.type = e.target.value; draw(); };
+    view.live = ['record', 'patient'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ staff & roles (admin)
+  async function viewUsers(main, m, view) {
+    main.innerHTML = `<div class="page-head"><h1>Staff &amp; roles</h1><div class="actions"><button class="btn primary" id="u-add">+ Add staff member</button></div></div>
+      <div class="card"><div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th>Last login</th><th></th></tr></thead><tbody id="urows"></tbody></table></div></div>
+      <div class="card"><h2 style="margin-bottom:10px">What each role can do</h2><dl class="details">
+        ${Object.entries(ROLE_INFO).map(([r, t]) => `<dt><span class="badge ${r}">${ROLE_LABEL[r]}</span></dt><dd>${esc(t)}</dd>`).join('')}</dl></div>`;
+    let users = [];
+    const roleOpts = Object.entries(ROLE_LABEL);
+    async function load() {
+      users = await api('GET', '/api/users');
+      $('#urows', main).innerHTML = users.map((u) => `<tr><td><b>${esc(u.full_name)}</b>${u.id === state.user.id ? ' <span class="small muted">(you)</span>' : ''}</td>
+        <td><span class="code">${esc(u.username)}</span></td><td><span class="badge ${u.role}">${ROLE_LABEL[u.role]}</span></td>
+        <td>${u.active ? '<span class="badge done">Active</span>' : '<span class="badge cancelled">Deactivated</span>'}</td>
+        <td class="small">${fmtDateTime(u.last_login)}</td><td><button class="btn sm" data-uid="${u.id}">Edit</button></td></tr>`).join('');
+    }
+    $('#u-add', main).onclick = () => openModal({
+      title: 'Add staff member',
+      body: `<div class="form-grid">${fld('full_name', 'Full name', '', { req: true })}${fld('username', 'Username (for login)', '', { req: true, placeholder: 'e.g. amina' })}
+        ${fld('role', 'Role', 'secretary', { options: roleOpts })}${fld('password', 'Temporary password', '', { req: true, type: 'text', placeholder: 'min. 6 characters' })}</div>
+        <p class="small muted">Give them the username and password. They can change the password under Settings after logging in.</p>`,
+      onSubmit: async (d) => { await api('POST', '/api/users', d); toast('Staff member added.', 'success'); await load(); },
+    });
+    $('#urows', main).onclick = (e) => {
+      const b = e.target.closest('[data-uid]'); if (!b) return;
+      const u = users.find((x) => x.id === Number(b.dataset.uid));
+      openModal({
+        title: `Edit ${u.full_name}`,
+        body: `<div class="form-grid">${fld('full_name', 'Full name', u.full_name, { req: true })}${fld('role', 'Role', u.role, { options: roleOpts })}
+          ${fld('password', 'Reset password (leave empty to keep)', '', { type: 'text' })}
+          <label class="check" style="align-self:end"><input type="checkbox" name="active" ${u.active ? 'checked' : ''}> Account active (can log in)</label></div>
+          <p class="small muted">Changing the role, resetting the password or deactivating logs this person out of every device immediately.</p>`,
+        onSubmit: async (d) => {
+          if (!d.password) delete d.password;
+          await api('PUT', `/api/users/${u.id}`, d); toast('Saved.', 'success'); await load();
+        },
+      });
+    };
+    view.live = ['user'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ activity log (admin)
+  async function viewActivity(main, m, view) {
+    main.innerHTML = `<div class="page-head"><h1>Activity log</h1></div>
+      <div class="card"><input id="aq" type="search" placeholder="Filter by staff name, action or patient…">
+      <div class="table-wrap" style="margin-top:12px"><table class="table"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Details</th></tr></thead><tbody id="lrows"></tbody></table></div>
+      <p class="small muted">Every login and every change is recorded here. Showing the latest 300 entries.</p></div>`;
+    let q = '';
+    async function load() {
+      const rows = await api('GET', `/api/audit?limit=300&q=${encodeURIComponent(q)}`);
+      $('#lrows', main).innerHTML = rows.map((r) => `<tr><td class="nowrap small">${fmtDateTime(r.at)}</td><td>${esc(r.user_name || '—')}</td>
+        <td><span class="code small">${esc(r.action)}</span></td><td>${r.entity === 'patient' && r.entity_id && r.action !== 'patient.delete'
+          ? `<a href="#/patients/${r.entity_id}">${esc(r.details || '')}</a>` : esc(r.details || '')}</td></tr>`).join('')
+        || '<tr><td colspan="4" class="empty">Nothing found.</td></tr>';
+    }
+    $('#aq', main).addEventListener('input', debounce((e) => { q = e.target.value.trim(); load().catch((x) => toast(x.message, 'error')); }, 250));
+    view.live = ['*'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ settings & network
+  async function viewSettings(main, m, view) {
+    const info = await api('GET', '/api/server-info');
+    const urls = info.addresses.map((a) => `http://${a.address}:${info.port}`);
+    main.innerHTML = `<div class="page-head"><h1>Settings &amp; network</h1></div>
+      <div class="grid cols-2">
+      <div class="card"><h2 style="margin-bottom:8px">Connect other computers</h2>
+        <p class="small muted" style="margin-top:0">On any laptop, tablet or phone connected to the <b>same clinic Wi-Fi or network</b>, open a web browser (Chrome or Edge) and type:</p>
+        ${urls.map((u) => `<div style="display:flex;gap:8px;align-items:center;margin:6px 0"><span class="code" style="font-size:1.1rem">${esc(u)}</span>
+          <button class="btn sm" data-copy="${esc(u)}">Copy</button></div>`).join('') || '<p class="alert-allergy">The server computer is not connected to any network right now.</p>'}
+        <p class="small muted">Tip: on each computer, bookmark that address or drag it to the desktop as a shortcut. If it doesn't open, run
+          <span class="code">Allow-Network-Access.bat</span> once on the server computer (see the guide).</p>
+        <p class="small muted">Server computer: <b>${esc(info.hostname)}</b> · DentoSense ${esc(info.version)}</p></div>
+      <div class="card"><h2 style="margin-bottom:8px">My password</h2>
+        <form id="pw" class="form-grid" style="grid-template-columns:1fr">
+          ${fld('current_password', 'Current password', '', { type: 'password', req: true, auto: 'current-password' })}
+          ${fld('new_password', 'New password (min. 6 characters)', '', { type: 'password', req: true, auto: 'new-password' })}
+          ${fld('new_password2', 'Repeat new password', '', { type: 'password', req: true, auto: 'new-password' })}
+          <div style="display:flex;gap:8px;align-items:center"><span class="form-error"></span><button class="btn primary">Change password</button></div></form></div>
+      </div>
+      ${can('backup.manage') ? `<div class="card"><div class="card-head"><h2>Backups</h2><div class="actions">
+          <button class="btn primary" id="b-full">Create full backup now</button><a class="btn" href="/api/backups/download">Download database copy</a></div></div>
+        <p class="small muted" style="margin-top:0">A copy of the database is saved automatically once a day (the last 30 are kept).
+          A <b>full backup</b> also copies every photo and X-ray. Copy the backup folder to a USB drive or external disk regularly.</p>
+        <p class="small">Data folder: <span class="code">${esc(info.dataDir)}</span><br>Backup folder: <span class="code">${esc(info.backupDir)}</span></p>
+        <div id="blist"></div></div>` : ''}`;
+    main.onclick = async (e) => {
+      const c = e.target.closest('[data-copy]');
+      if (c) { try { await navigator.clipboard.writeText(c.dataset.copy); toast('Copied.'); } catch { prompt('Copy this address:', c.dataset.copy); } }
+    };
+    const pw = $('#pw', main);
+    pw.onsubmit = async (e) => {
+      e.preventDefault();
+      const d = formData(pw); const err = $('.form-error', pw); err.textContent = '';
+      if (d.new_password !== d.new_password2) { err.textContent = 'New passwords do not match.'; return; }
+      try { await api('POST', '/api/me/password', d); pw.reset(); toast('Password changed.', 'success'); } catch (x) { err.textContent = x.message; }
+    };
+    if (can('backup.manage')) {
+      const loadBackups = async () => {
+        const b = await api('GET', '/api/backups');
+        $('#blist', main).innerHTML = b.backups.length ? `<table class="table"><thead><tr><th>Backup</th><th>Type</th><th>Created</th><th>Size</th></tr></thead><tbody>
+          ${b.backups.slice(0, 15).map((x) => `<tr><td><span class="code small">${esc(x.name)}</span></td><td>${x.kind === 'full' ? 'Full (database + images)' : 'Daily (database)'}</td>
+          <td>${fmtDateTime(x.created)}</td><td>${x.size ? fmtSize(x.size) : '—'}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">No backups yet.</div>';
+      };
+      $('#b-full', main).onclick = async (e) => {
+        const btn = e.target; btn.disabled = true; btn.textContent = 'Backing up…';
+        try { const r = await api('POST', '/api/backups'); toast(`Full backup saved to ${r.path}`, 'success'); await loadBackups(); }
+        catch (x) { toast(x.message, 'error'); }
+        finally { btn.disabled = false; btn.textContent = 'Create full backup now'; }
+      };
+      await loadBackups();
+    }
+  }
+
+  // ------------------------------------------------------------------ start
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#modal-root').innerHTML) closeModal(); });
+  window.addEventListener('hashchange', render);
+  (async () => {
+    try {
+      const r = await fetch('/api/me');
+      if (r.ok) { setSession(await r.json()); startLive(); }
+    } catch { }
+    render();
+  })();
+})();

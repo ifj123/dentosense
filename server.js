@@ -1,0 +1,1507 @@
+'use strict';
+/**
+ * DentoSense — dental clinic management server.
+ *
+ * Zero dependencies: runs on plain Node.js (v22.13+) using the built-in SQLite module.
+ * ONE computer in the clinic runs this server. Every other computer / tablet / phone on the
+ * same network (Wi-Fi or cable) opens it in a web browser. No internet connection is needed.
+ *
+ * Layout on disk (everything lives inside the app folder, so copying the folder copies it all):
+ *   data/dentosense.db      the database (patients, visits, appointments, users, audit log)
+ *   data/uploads/<id>/...   photos, X-rays and documents, one folder per patient
+ *   data/backups/...        automatic daily copies of the database + manual full backups
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const os = require('node:os');
+const { exec } = require('node:child_process');
+let DatabaseSync;
+try { ({ DatabaseSync } = require('node:sqlite')); } catch {
+  console.error(`\n  DentoSense needs Node.js 22.13 or newer (this computer has ${process.version}).` +
+    '\n  Use the bundled runtime (run tools\\make-portable.ps1) or install a newer Node.js from https://nodejs.org\n');
+  process.exit(1);
+}
+
+const VERSION = require('./package.json').version;
+const ROOT = __dirname;
+
+// ---------------------------------------------------------------------------
+// Configuration (config.json next to this file; environment variables override)
+// ---------------------------------------------------------------------------
+let fileConfig = {};
+try { fileConfig = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')); }
+catch (e) { if (e.code !== 'ENOENT') console.warn('config.json could not be read:', e.message); }
+
+const resolveDir = (p, fallback) => path.resolve(ROOT, p && String(p).trim() ? p : fallback);
+const CONFIG = {
+  clinicName: fileConfig.clinicName || 'DentoSense Dental Clinic',
+  port: Number(process.env.PORT || fileConfig.port || 3000),
+  openBrowser: process.env.NO_BROWSER ? false : fileConfig.openBrowserOnStart !== false,
+  sessionHours: Number(fileConfig.sessionHours || 12),
+  dailyBackupsToKeep: Number(fileConfig.dailyBackupsToKeep || 30),
+};
+const DATA_DIR = resolveDir(process.env.DENTOSENSE_DATA || fileConfig.dataDir, 'data');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const BACKUP_DIR = resolveDir(fileConfig.backupDir, path.join(DATA_DIR, 'backups'));
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const MAX_JSON = 1024 * 1024;          // 1 MB
+const MAX_UPLOAD = 40 * 1024 * 1024;   // 40 MB per file
+
+for (const d of [DATA_DIR, UPLOAD_DIR, BACKUP_DIR]) fs.mkdirSync(d, { recursive: true });
+
+// ---------------------------------------------------------------------------
+// Database
+// ---------------------------------------------------------------------------
+const db = new DatabaseSync(path.join(DATA_DIR, 'dentosense.db'));
+db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`);
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  full_name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin','dentist','secretary','assistant')),
+  password_hash TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS patients (
+  id INTEGER PRIMARY KEY,
+  file_no TEXT UNIQUE,
+  first_name TEXT NOT NULL,
+  last_name TEXT NOT NULL,
+  gender TEXT, dob TEXT, phone TEXT, alt_phone TEXT, email TEXT, address TEXT,
+  occupation TEXT, national_id TEXT,
+  emergency_name TEXT, emergency_phone TEXT,
+  insurance_provider TEXT, insurance_number TEXT,
+  allergies TEXT, medical_history TEXT, medications TEXT,
+  referred_by TEXT, notes TEXT,
+  created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL,
+  updated_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_patients_name ON patients(last_name, first_name);
+CREATE INDEX IF NOT EXISTS idx_patients_updated ON patients(updated_at);
+CREATE TABLE IF NOT EXISTS visits (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  visit_date TEXT NOT NULL,
+  complaint TEXT, diagnosis TEXT, treatment TEXT, teeth TEXT, notes TEXT,
+  dentist_id INTEGER REFERENCES users(id),
+  created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_visits_patient ON visits(patient_id, visit_date);
+CREATE TABLE IF NOT EXISTS doctor_notes (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  body TEXT NOT NULL,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  author_id INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_patient ON doctor_notes(patient_id, created_at);
+CREATE TABLE IF NOT EXISTS images (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  stored_name TEXT NOT NULL,
+  original_name TEXT, mime TEXT NOT NULL, size INTEGER NOT NULL,
+  category TEXT, tooth TEXT, caption TEXT,
+  uploaded_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_images_patient ON images(patient_id, created_at);
+CREATE TABLE IF NOT EXISTS appointments (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  start_at TEXT NOT NULL,
+  duration_min INTEGER NOT NULL DEFAULT 30,
+  dentist_id INTEGER REFERENCES users(id),
+  reason TEXT,
+  status TEXT NOT NULL DEFAULT 'scheduled',
+  created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_appt_start ON appointments(start_at);
+CREATE INDEX IF NOT EXISTS idx_appt_patient ON appointments(patient_id);
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  user_id INTEGER, user_name TEXT,
+  action TEXT NOT NULL, entity TEXT, entity_id INTEGER, details TEXT
+);
+-- Old paper records archive. A record is either linked to a registered patient (patient_id),
+-- or only carries the name written on it (patient_name) until someone links it.
+CREATE TABLE IF NOT EXISTS old_records (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER REFERENCES patients(id) ON DELETE CASCADE,
+  patient_name TEXT,
+  stored_name TEXT NOT NULL,
+  original_name TEXT, mime TEXT NOT NULL, size INTEGER NOT NULL,
+  category TEXT, record_date TEXT, caption TEXT,
+  uploaded_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_old_records_patient ON old_records(patient_id);
+-- Payments. Amounts are stored in cents (whole numbers) so totals never have rounding errors.
+CREATE TABLE IF NOT EXISTS payment_methods (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  active INTEGER NOT NULL DEFAULT 1,
+  sort INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  paid_on TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  method_id INTEGER REFERENCES payment_methods(id),
+  method_name TEXT NOT NULL,
+  description TEXT, reference TEXT,
+  received_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payments_patient ON payments(patient_id);
+CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(paid_on);
+-- Treatment costs: what the patient owes. Only a dentist or the admin sets them; payments (which can be made in
+-- parts, over several visits) reduce the balance. Balance = all costs - all payments of the patient.
+CREATE TABLE IF NOT EXISTS charges (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  visit_id INTEGER REFERENCES visits(id) ON DELETE SET NULL,
+  charged_on TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  description TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_charges_patient ON charges(patient_id);
+CREATE INDEX IF NOT EXISTS idx_charges_visit ON charges(visit_id);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+`);
+
+// One visit = one trip through the queue. Notes, payments and photos taken during it all point to the same
+// visit, so the patient file can show each visit as one entry. (Columns are added this way so that
+// existing databases are upgraded in place, keeping their data.)
+function addColumn(table, column, definition) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+addColumn('visits', 'appointment_id', 'INTEGER REFERENCES appointments(id) ON DELETE SET NULL');
+addColumn('payments', 'visit_id', 'INTEGER REFERENCES visits(id) ON DELETE SET NULL');
+addColumn('images', 'visit_id', 'INTEGER REFERENCES visits(id) ON DELETE SET NULL');
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_visits_appt ON visits(appointment_id) WHERE appointment_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_payments_visit ON payments(visit_id);
+         CREATE INDEX IF NOT EXISTS idx_images_visit ON images(visit_id);`);
+
+// Default payment options on first start; the admin can rename, hide, delete or add more.
+if (db.prepare(`SELECT COUNT(*) AS n FROM payment_methods`).get().n === 0) {
+  const ins = db.prepare(`INSERT INTO payment_methods (name, sort, created_at) VALUES (?,?,?)`);
+  ['Cash', 'Mobile money', 'Card', 'Bank transfer', 'Insurance', 'Cheque'].forEach((n, i) => ins.run(n, i, new Date().toISOString()));
+}
+
+const RECORDS_DIR = path.join(UPLOAD_DIR, 'records');
+fs.mkdirSync(RECORDS_DIR, { recursive: true });
+
+// Upgrade: an earlier test version kept old records inside the patient images (images.kind = 'record').
+// Move any such rows and their files into the old_records archive. Safe to run on every start.
+if (db.prepare(`PRAGMA table_info(images)`).all().some((c) => c.name === 'kind')) {
+  for (const r of db.prepare(`SELECT * FROM images WHERE kind = 'record'`).all()) {
+    const from = path.join(UPLOAD_DIR, String(r.patient_id), path.basename(r.stored_name));
+    try { if (fs.existsSync(from)) fs.renameSync(from, path.join(RECORDS_DIR, path.basename(r.stored_name))); }
+    catch (e) { console.warn('Could not move old record file', from, e.message); continue; }
+    db.prepare(`INSERT INTO old_records (patient_id, stored_name, original_name, mime, size, category, record_date, caption, uploaded_by, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(r.patient_id, r.stored_name, r.original_name, r.mime, r.size, r.category,
+      r.record_date ?? null, r.caption, r.uploaded_by, r.created_at, r.created_at);
+    db.prepare(`DELETE FROM images WHERE id = ?`).run(r.id);
+  }
+}
+
+const stmtCache = new Map();
+function st(sql) {
+  let s = stmtCache.get(sql);
+  if (!s) { s = db.prepare(sql); stmtCache.set(sql, s); }
+  return s;
+}
+const fix = (p) => p.map((v) => (v === undefined ? null : v));
+const all = (sql, ...p) => st(sql).all(...fix(p));
+const get = (sql, ...p) => st(sql).get(...fix(p));
+const run = (sql, ...p) => st(sql).run(...fix(p));
+function tx(fn) {
+  db.exec('BEGIN');
+  try { const r = fn(); db.exec('COMMIT'); return r; }
+  catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+// ---------------------------------------------------------------------------
+// Roles & permissions
+// ---------------------------------------------------------------------------
+// Admin-only permissions: users.manage, patients.delete, visits.delete, records.write (upload/edit/delete
+// old records), payments.edit (correct/delete a payment), payments.options (payment options & currency),
+// charges.write (set/correct a treatment cost: admin and dentist only; the front desk only records amounts paid),
+// audit.read, backup.manage
+const ROLES = {
+  admin: ['*'],
+  dentist: ['patients.read', 'patients.write', 'visits.read', 'visits.write', 'notes.read', 'notes.write',
+    'images.read', 'images.write', 'images.delete', 'records.read', 'payments.read', 'charges.write',
+    'appointments.read', 'appointments.write'],
+  secretary: ['patients.read', 'patients.write', 'images.read', 'images.write', 'payments.read', 'payments.write',
+    'appointments.read', 'appointments.write'],
+  assistant: ['patients.read', 'visits.read', 'notes.read', 'images.read', 'images.write', 'records.read',
+    'appointments.read'],
+};
+const can = (user, perm) => {
+  const p = ROLES[user.role] || [];
+  return p.includes('*') || p.includes(perm);
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const nowIso = () => new Date().toISOString();
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+const localDate = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const localDateTime = (d = new Date()) => `${localDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+function str(v, max = 500) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  if (s.length > max) throw new HttpError(400, `A field is too long (max ${max} characters).`);
+  return s;
+}
+function required(v, label, max) {
+  const s = str(v, max);
+  if (!s) throw new HttpError(400, `${label} is required.`);
+  return s;
+}
+const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s);
+const isDateTime = (s) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s);
+const intId = (v) => {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw new HttpError(400, 'Invalid id.');
+  return n;
+};
+const likeTerm = (q) => `%${q.replace(/[\\%_]/g, (m) => '\\' + m)}%`;
+
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(pw, salt, 64);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+function verifyPassword(pw, stored) {
+  const [alg, saltHex, hashHex] = String(stored).split('$');
+  if (alg !== 'scrypt' || !saltHex || !hashHex) return false;
+  const expected = Buffer.from(hashHex, 'hex');
+  const actual = crypto.scryptSync(String(pw), Buffer.from(saltHex, 'hex'), expected.length);
+  return crypto.timingSafeEqual(actual, expected);
+}
+function checkNewPassword(pw) {
+  if (typeof pw !== 'string' || pw.length < 6) throw new HttpError(400, 'Password must be at least 6 characters.');
+  if (pw.length > 200) throw new HttpError(400, 'Password is too long.');
+}
+
+function audit(user, action, entity, entityId, details) {
+  run(`INSERT INTO audit_log (at, user_id, user_name, action, entity, entity_id, details) VALUES (?,?,?,?,?,?,?)`,
+    nowIso(), user ? user.id : null, user ? user.full_name : null, action, entity, entityId ?? null,
+    details ?? null);
+}
+
+const patientName = (id) => {
+  const p = get(`SELECT first_name, last_name FROM patients WHERE id = ?`, id);
+  return p ? `${p.first_name} ${p.last_name}` : `patient #${id}`;
+};
+
+// ---------------------------------------------------------------------------
+// Live updates (Server-Sent Events): every open browser gets a message whenever data changes
+// ---------------------------------------------------------------------------
+const liveClients = new Set();
+function broadcast(user, ev) {
+  const msg = `data: ${JSON.stringify({ ...ev, by: user?.full_name, by_id: user?.id, at: nowIso() })}\n\n`;
+  for (const c of liveClients) { try { c.res.write(msg); } catch { /* closed */ } }
+}
+function disconnectUser(userId) {
+  for (const c of liveClients) {
+    if (c.userId === userId) { try { c.res.write(`data: {"type":"logout"}\n\n`); c.res.end(); } catch { } liveClients.delete(c); }
+  }
+}
+setInterval(() => { for (const c of liveClients) { try { c.res.write(': ping\n\n'); } catch { } } }, 25000).unref();
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+const COOKIE = 'ds_session';
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function createSession(res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const ms = CONFIG.sessionHours * 3600 * 1000;
+  run(`INSERT INTO sessions (token, user_id, expires_at) VALUES (?,?,?)`, token, userId, Date.now() + ms);
+  res.setHeader('Set-Cookie', `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${ms / 1000}`);
+}
+function sessionUser(req) {
+  const token = parseCookies(req)[COOKIE];
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
+  const row = get(`SELECT s.token, s.expires_at, u.id, u.username, u.full_name, u.role
+                   FROM sessions s JOIN users u ON u.id = s.user_id
+                   WHERE s.token = ? AND u.active = 1`, token);
+  if (!row || row.expires_at < Date.now()) return null;
+  const ms = CONFIG.sessionHours * 3600 * 1000;
+  if (row.expires_at - Date.now() < ms - 3600 * 1000) {        // slide the expiry at most once per hour
+    run(`UPDATE sessions SET expires_at = ? WHERE token = ?`, Date.now() + ms, token);
+  }
+  return { id: row.id, username: row.username, full_name: row.full_name, role: row.role, token };
+}
+setInterval(() => run(`DELETE FROM sessions WHERE expires_at < ?`, Date.now()), 3600 * 1000).unref();
+
+// Simple brute-force protection for the login form
+const loginFailures = new Map();
+function loginGuard(key) {
+  const f = loginFailures.get(key);
+  if (f && f.count >= 8 && Date.now() - f.last < 5 * 60 * 1000) {
+    throw new HttpError(429, 'Too many failed attempts. Wait 5 minutes and try again.');
+  }
+}
+function loginFailed(key) {
+  const f = loginFailures.get(key) || { count: 0, last: 0 };
+  if (Date.now() - f.last > 5 * 60 * 1000) f.count = 0;
+  f.count++; f.last = Date.now();
+  loginFailures.set(key, f);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP plumbing
+// ---------------------------------------------------------------------------
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new HttpError(413, 'Upload is too large.')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function readJson(req) {
+  const buf = await readBody(req, MAX_JSON);
+  if (!buf.length) return {};
+  try {
+    const v = JSON.parse(buf.toString('utf8'));
+    return v && typeof v === 'object' ? v : {};
+  } catch { throw new HttpError(400, 'Invalid JSON.'); }
+}
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+const routes = [];
+function route(method, pattern, perm, handler) {
+  const keys = [];
+  const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
+  routes.push({ method, re, keys, perm, handler });
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
+};
+function serveStatic(req, res, pathname) {
+  let rel;
+  try { rel = decodeURIComponent(pathname); } catch { res.writeHead(400).end(); return; }
+  if (rel === '/') rel = '/index.html';
+  const file = path.join(PUBLIC_DIR, path.normalize(rel));
+  if (!file.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(404).end(); return; }
+  fs.stat(file, (err, stat) => {
+    if (err || !stat.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found'); return; }
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Cache-Control': 'no-cache',
+    });
+    if (req.method === 'HEAD') { res.end(); return; }
+    fs.createReadStream(file).pipe(res);
+  });
+}
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; " +
+    "script-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+};
+
+async function handle(req, res) {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+  const url = new URL(req.url, 'http://localhost');
+  if (!url.pathname.startsWith('/api/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
+    return serveStatic(req, res, url.pathname);
+  }
+  // Every state-changing call must carry this header. Browsers do not let other websites
+  // add custom headers to cross-site requests, so this blocks cross-site request forgery.
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers['x-ds'] !== '1') {
+    throw new HttpError(403, 'Missing request header.');
+  }
+  let match = null; let methodMismatch = false;
+  for (const r of routes) {
+    const m = r.re.exec(url.pathname);
+    if (!m) continue;
+    if (r.method !== req.method) { methodMismatch = true; continue; }
+    match = { r, m }; break;
+  }
+  if (!match) throw new HttpError(methodMismatch ? 405 : 404, 'Not found.');
+  const { r, m } = match;
+  const params = {};
+  r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+  const user = sessionUser(req);
+  if (r.perm) {
+    if (!user) throw new HttpError(401, 'Please log in.');
+    if (r.perm !== 'auth' && !can(user, r.perm)) throw new HttpError(403, 'Your account does not have permission to do this.');
+  }
+  const ctx = {
+    req, res, url, params, user,
+    query: Object.fromEntries(url.searchParams),
+    ip: req.socket.remoteAddress,
+    body: () => readJson(req),
+  };
+  const result = await r.handler(ctx);
+  if (res.headersSent || res.writableEnded) return;
+  sendJson(res, 200, result === undefined ? { ok: true } : result);
+}
+
+// ---------------------------------------------------------------------------
+// API: setup, auth, account
+// ---------------------------------------------------------------------------
+const userCount = () => get(`SELECT COUNT(*) AS n FROM users`).n;
+const publicUser = (u) => ({ id: u.id, username: u.username, full_name: u.full_name, role: u.role });
+const meResponse = (u) => ({ user: publicUser(u), permissions: ROLES[u.role], clinicName: CONFIG.clinicName, version: VERSION });
+
+route('GET', '/api/setup', null, () => ({ needsSetup: userCount() === 0, clinicName: CONFIG.clinicName, version: VERSION }));
+
+route('POST', '/api/setup', null, async (ctx) => {
+  const b = await ctx.body();
+  if (userCount() > 0) throw new HttpError(409, 'Setup has already been completed.');
+  const full_name = required(b.full_name, 'Full name', 100);
+  const username = required(b.username, 'Username', 32);
+  if (!/^[a-zA-Z0-9._-]{3,32}$/.test(username)) throw new HttpError(400, 'Username must be 3-32 letters, numbers, dots, dashes or underscores.');
+  checkNewPassword(b.password);
+  const id = Number(run(`INSERT INTO users (username, full_name, role, password_hash, created_at) VALUES (?,?,?,?,?)`,
+    username, full_name, 'admin', hashPassword(b.password), nowIso()).lastInsertRowid);
+  const user = get(`SELECT * FROM users WHERE id = ?`, id);
+  audit(user, 'setup', 'user', id, 'Created first administrator account');
+  createSession(ctx.res, id);
+  return meResponse(user);
+});
+
+route('POST', '/api/login', null, async (ctx) => {
+  const b = await ctx.body();
+  const username = String(b.username || '').trim();
+  const key = `${ctx.ip}|${username.toLowerCase()}`;
+  loginGuard(key);
+  const user = get(`SELECT * FROM users WHERE username = ?`, username);
+  if (!user || !verifyPassword(b.password || '', user.password_hash)) {
+    loginFailed(key);
+    throw new HttpError(401, 'Wrong username or password.');
+  }
+  if (!user.active) throw new HttpError(403, 'This account has been deactivated. Ask the administrator.');
+  loginFailures.delete(key);
+  createSession(ctx.res, user.id);
+  audit(user, 'login', 'user', user.id, `from ${ctx.ip}`);
+  return meResponse(user);
+});
+
+route('POST', '/api/logout', 'auth', (ctx) => {
+  run(`DELETE FROM sessions WHERE token = ?`, ctx.user.token);
+  ctx.res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+});
+
+route('GET', '/api/me', 'auth', (ctx) => meResponse(ctx.user));
+
+route('POST', '/api/me/password', 'auth', async (ctx) => {
+  const b = await ctx.body();
+  const u = get(`SELECT * FROM users WHERE id = ?`, ctx.user.id);
+  if (!verifyPassword(b.current_password || '', u.password_hash)) throw new HttpError(400, 'Current password is wrong.');
+  checkNewPassword(b.new_password);
+  run(`UPDATE users SET password_hash = ? WHERE id = ?`, hashPassword(b.new_password), u.id);
+  run(`DELETE FROM sessions WHERE user_id = ? AND token <> ?`, u.id, ctx.user.token);
+  audit(ctx.user, 'password.change', 'user', u.id, 'Changed own password');
+});
+
+// Live update stream
+route('GET', '/api/events', 'auth', (ctx) => {
+  ctx.res.writeHead(200, {
+    'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive',
+  });
+  ctx.res.write(`retry: 3000\ndata: {"type":"hello"}\n\n`);
+  const client = { res: ctx.res, userId: ctx.user.id };
+  liveClients.add(client);
+  ctx.req.on('close', () => liveClients.delete(client));
+});
+
+// ---------------------------------------------------------------------------
+// API: staff, users (admin)
+// ---------------------------------------------------------------------------
+route('GET', '/api/staff', 'auth', () =>
+  all(`SELECT id, full_name, role FROM users WHERE active = 1 ORDER BY full_name`));
+
+route('GET', '/api/users', 'users.manage', () =>
+  all(`SELECT id, username, full_name, role, active, created_at,
+         (SELECT MAX(at) FROM audit_log a WHERE a.user_id = users.id AND a.action = 'login') AS last_login
+       FROM users ORDER BY active DESC, full_name`));
+
+route('POST', '/api/users', 'users.manage', async (ctx) => {
+  const b = await ctx.body();
+  const full_name = required(b.full_name, 'Full name', 100);
+  const username = required(b.username, 'Username', 32);
+  if (!/^[a-zA-Z0-9._-]{3,32}$/.test(username)) throw new HttpError(400, 'Username must be 3-32 letters, numbers, dots, dashes or underscores.');
+  if (!ROLES[b.role]) throw new HttpError(400, 'Choose a role.');
+  checkNewPassword(b.password);
+  if (get(`SELECT id FROM users WHERE username = ?`, username)) throw new HttpError(409, 'That username is already taken.');
+  const id = Number(run(`INSERT INTO users (username, full_name, role, password_hash, created_at) VALUES (?,?,?,?,?)`,
+    username, full_name, b.role, hashPassword(b.password), nowIso()).lastInsertRowid);
+  audit(ctx.user, 'user.create', 'user', id, `${full_name} (${username}) as ${b.role}`);
+  broadcast(ctx.user, { type: 'user', action: 'created', id, summary: `added staff account ${full_name}` });
+  return get(`SELECT id, username, full_name, role, active, created_at FROM users WHERE id = ?`, id);
+});
+
+route('PUT', '/api/users/:id', 'users.manage', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const b = await ctx.body();
+  const u = get(`SELECT * FROM users WHERE id = ?`, id);
+  if (!u) throw new HttpError(404, 'User not found.');
+  const full_name = b.full_name !== undefined ? required(b.full_name, 'Full name', 100) : u.full_name;
+  const role = b.role !== undefined ? b.role : u.role;
+  if (!ROLES[role]) throw new HttpError(400, 'Invalid role.');
+  const active = b.active !== undefined ? (b.active ? 1 : 0) : u.active;
+  const activeAdmins = get(`SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1 AND id <> ?`, id).n;
+  if (u.role === 'admin' && u.active && (role !== 'admin' || !active) && activeAdmins === 0) {
+    throw new HttpError(400, 'There must always be at least one active administrator.');
+  }
+  run(`UPDATE users SET full_name = ?, role = ?, active = ? WHERE id = ?`, full_name, role, active, id);
+  const changes = [];
+  if (full_name !== u.full_name) changes.push(`name → ${full_name}`);
+  if (role !== u.role) changes.push(`role ${u.role} → ${role}`);
+  if (active !== u.active) changes.push(active ? 'reactivated' : 'deactivated');
+  if (b.password) {
+    checkNewPassword(b.password);
+    run(`UPDATE users SET password_hash = ? WHERE id = ?`, hashPassword(b.password), id);
+    changes.push('password reset');
+  }
+  if (!active || b.password || role !== u.role) {
+    run(`DELETE FROM sessions WHERE user_id = ?`, id);   // force a fresh login
+    disconnectUser(id);
+  }
+  audit(ctx.user, 'user.update', 'user', id, `${u.full_name}: ${changes.join(', ') || 'no changes'}`);
+  broadcast(ctx.user, { type: 'user', action: 'updated', id, summary: `updated staff account ${full_name}` });
+  return get(`SELECT id, username, full_name, role, active, created_at FROM users WHERE id = ?`, id);
+});
+
+// ---------------------------------------------------------------------------
+// API: patients
+// ---------------------------------------------------------------------------
+const PATIENT_FIELDS = {
+  first_name: 100, last_name: 100, gender: 20, dob: 10, phone: 40, alt_phone: 40, email: 200, address: 500,
+  occupation: 100, national_id: 60, emergency_name: 100, emergency_phone: 40, insurance_provider: 100,
+  insurance_number: 100, allergies: 2000, medical_history: 5000, medications: 2000, referred_by: 200, notes: 10000,
+};
+function cleanPatient(b) {
+  const p = {};
+  for (const [k, max] of Object.entries(PATIENT_FIELDS)) p[k] = str(b[k], max);
+  if (!p.first_name) throw new HttpError(400, 'First name is required.');
+  if (!p.last_name) throw new HttpError(400, 'Last name is required.');
+  if (p.dob && !isDate(p.dob)) throw new HttpError(400, 'Date of birth is not a valid date.');
+  return p;
+}
+function getPatient(id) {
+  const p = get(`SELECT p.*, cu.full_name AS created_by_name, uu.full_name AS updated_by_name,
+                   (SELECT COUNT(*) FROM images i WHERE i.patient_id = p.id) AS image_count,
+                   (SELECT COUNT(*) FROM old_records r WHERE r.patient_id = p.id) AS record_count,
+                   (SELECT COUNT(*) FROM payments y WHERE y.patient_id = p.id) AS payment_count,
+                   (SELECT COUNT(*) FROM visits v WHERE v.patient_id = p.id) AS visit_count,
+                   (SELECT COUNT(*) FROM doctor_notes n WHERE n.patient_id = p.id) AS note_count,
+                   (SELECT MAX(visit_date) FROM visits v WHERE v.patient_id = p.id) AS last_visit
+                 FROM patients p
+                 LEFT JOIN users cu ON cu.id = p.created_by
+                 LEFT JOIN users uu ON uu.id = p.updated_by
+                 WHERE p.id = ?`, id);
+  if (!p) throw new HttpError(404, 'Patient not found.');
+  return p;
+}
+
+route('GET', '/api/patients', 'patients.read', (ctx) => {
+  const q = String(ctx.query.q || '').trim().slice(0, 100);
+  const limit = Math.min(Math.max(Number(ctx.query.limit) || 100, 1), 500);
+  const like = likeTerm(q);
+  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.updated_at,
+                (SELECT MAX(visit_date) FROM visits v WHERE v.patient_id = p.id) AS last_visit,
+                (SELECT COUNT(*) FROM images i WHERE i.patient_id = p.id) AS image_count
+              FROM patients p
+              WHERE ?1 = '' OR p.first_name LIKE ?2 ESCAPE '\\' OR p.last_name LIKE ?2 ESCAPE '\\'
+                 OR (p.first_name || ' ' || p.last_name) LIKE ?2 ESCAPE '\\'
+                 OR (p.last_name || ' ' || p.first_name) LIKE ?2 ESCAPE '\\'
+                 OR p.phone LIKE ?2 ESCAPE '\\' OR p.alt_phone LIKE ?2 ESCAPE '\\'
+                 OR p.file_no LIKE ?2 ESCAPE '\\' OR p.national_id LIKE ?2 ESCAPE '\\'
+              ORDER BY p.updated_at DESC LIMIT ?3`, q, like, limit);
+});
+
+route('POST', '/api/patients', 'patients.write', async (ctx) => {
+  const b = await ctx.body();
+  const p = cleanPatient(b);
+  const now = nowIso();
+  let apptId = null;
+  const id = tx(() => {
+    const cols = Object.keys(p);
+    const newId = Number(run(
+      `INSERT INTO patients (${cols.join(', ')}, created_by, created_at, updated_by, updated_at)
+       VALUES (${cols.map(() => '?').join(', ')}, ?, ?, ?, ?)`,
+      ...cols.map((c) => p[c]), ctx.user.id, now, ctx.user.id, now).lastInsertRowid);
+    run(`UPDATE patients SET file_no = ? WHERE id = ?`, `DS-${pad(newId, 5)}`, newId);
+    if (b.check_in && can(ctx.user, 'appointments.write')) {
+      apptId = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, reason, status, created_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?)`, newId, localDateTime(), 30, str(b.check_in_reason, 300) || 'Walk-in',
+      'waiting', ctx.user.id, now, now).lastInsertRowid);
+    }
+    return newId;
+  });
+  const name = `${p.first_name} ${p.last_name}`;
+  audit(ctx.user, 'patient.create', 'patient', id, name);
+  broadcast(ctx.user, { type: 'patient', action: 'created', id, patient_id: id, summary: `registered ${name}` });
+  if (apptId) broadcast(ctx.user, { type: 'appointment', action: 'created', id: apptId, patient_id: id, summary: `checked in ${name}` });
+  return { ...getPatient(id), checked_in_appointment_id: apptId };   // the screen opens this visit next
+});
+
+route('GET', '/api/patients/:id', 'patients.read', (ctx) => {
+  const id = intId(ctx.params.id);
+  return { ...getPatient(id), account: can(ctx.user, 'payments.read') ? accountOf(id) : null };
+});
+
+route('PUT', '/api/patients/:id', 'patients.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const before = getPatient(id);
+  const p = cleanPatient(await ctx.body());
+  const cols = Object.keys(p);
+  run(`UPDATE patients SET ${cols.map((c) => `${c} = ?`).join(', ')}, updated_by = ?, updated_at = ? WHERE id = ?`,
+    ...cols.map((c) => p[c]), ctx.user.id, nowIso(), id);
+  const changed = cols.filter((c) => (before[c] ?? null) !== p[c]);
+  audit(ctx.user, 'patient.update', 'patient', id, `${p.first_name} ${p.last_name}: ${changed.join(', ') || 'no changes'}`);
+  broadcast(ctx.user, { type: 'patient', action: 'updated', id, patient_id: id, summary: `updated ${p.first_name} ${p.last_name}'s details` });
+  return getPatient(id);
+});
+
+route('DELETE', '/api/patients/:id', 'patients.delete', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const p = getPatient(id);
+  const recordFiles = all(`SELECT stored_name FROM old_records WHERE patient_id = ?`, id);
+  run(`DELETE FROM patients WHERE id = ?`, id);   // visits, images, old records, appointments cascade
+  for (const r of recordFiles) await fsp.rm(path.join(RECORDS_DIR, path.basename(r.stored_name)), { force: true });
+  await fsp.rm(path.join(UPLOAD_DIR, String(id)), { recursive: true, force: true });
+  audit(ctx.user, 'patient.delete', 'patient', id, `${p.first_name} ${p.last_name} (${p.file_no})`);
+  broadcast(ctx.user, { type: 'patient', action: 'deleted', id, patient_id: id, summary: `deleted patient ${p.first_name} ${p.last_name}` });
+});
+
+// ---------------------------------------------------------------------------
+// API: visits (clinical notes)
+// ---------------------------------------------------------------------------
+function cleanVisit(b) {
+  const v = {
+    visit_date: required(b.visit_date, 'Visit date', 10),
+    complaint: str(b.complaint, 2000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
+    teeth: str(b.teeth, 200), notes: str(b.notes, 10000),
+    dentist_id: b.dentist_id ? intId(b.dentist_id) : null,
+  };
+  if (!isDate(v.visit_date)) throw new HttpError(400, 'Visit date is not a valid date.');
+  return v;
+}
+const VISIT_SELECT = `SELECT v.*, d.full_name AS dentist_name, c.full_name AS created_by_name
+                      FROM visits v LEFT JOIN users d ON d.id = v.dentist_id LEFT JOIN users c ON c.id = v.created_by`;
+
+// The visit belonging to a queue entry, created the first time anything (note, payment, photo) is saved for it.
+function ensureVisit(apptId, user, patientId) {
+  const a = get(`SELECT * FROM appointments WHERE id = ?`, apptId);
+  if (!a) throw new HttpError(404, 'Appointment not found.');
+  if (patientId && a.patient_id !== patientId) throw new HttpError(400, 'That appointment belongs to another patient.');
+  let v = get(`SELECT * FROM visits WHERE appointment_id = ?`, apptId);
+  if (!v) {
+    const now = nowIso();
+    const id = Number(run(`INSERT INTO visits (patient_id, appointment_id, visit_date, dentist_id, complaint, created_by, created_at, updated_at)
+                           VALUES (?,?,?,?,?,?,?,?)`, a.patient_id, apptId, a.start_at.slice(0, 10), a.dentist_id, a.reason,
+    user.id, now, now).lastInsertRowid);
+    v = get(`SELECT * FROM visits WHERE id = ?`, id);
+  }
+  return v;
+}
+
+// Visit history: every visit with the payments and photos that belong to it (as far as the user may see them)
+route('GET', '/api/patients/:id/visits', 'visits.read', (ctx) => {
+  const pid = intId(ctx.params.id);
+  const visits = all(`${VISIT_SELECT} WHERE v.patient_id = ? ORDER BY v.visit_date DESC, v.id DESC`, pid);
+  const pays = can(ctx.user, 'payments.read') ? all(`${PAYMENT_SELECT} WHERE y.patient_id = ? AND y.visit_id IS NOT NULL ORDER BY y.id`, pid) : [];
+  const imgs = can(ctx.user, 'images.read') ? all(`${IMAGE_SELECT} WHERE i.patient_id = ? AND i.visit_id IS NOT NULL ORDER BY i.id`, pid) : [];
+  return visits.map((v) => ({ ...v, payments: pays.filter((y) => y.visit_id === v.id), images: imgs.filter((i) => i.visit_id === v.id) }));
+});
+
+// The patient's Visits tab: one timeline instead of separate lists. Upcoming appointments first, then every
+// visit (with its notes, payments and photos), plus payments made outside a visit. Filtered by role:
+// e.g. the secretary sees dates, reasons and payments, but not the clinical notes.
+route('GET', '/api/patients/:id/timeline', 'patients.read', (ctx) => {
+  const pid = intId(ctx.params.id);
+  getPatient(pid);
+  const u = ctx.user;
+  const seeNotes = can(u, 'visits.read'), seePay = can(u, 'payments.read'), seeImg = can(u, 'images.read');
+  const visits = all(`${VISIT_SELECT} WHERE v.patient_id = ?`, pid);
+  const appts = can(u, 'appointments.read') ? all(`${APPT_SELECT} WHERE a.patient_id = ?`, pid) : [];
+  const pays = seePay ? all(`${PAYMENT_SELECT} WHERE y.patient_id = ? ORDER BY y.id`, pid) : [];
+  const chgs = seePay ? all(`${CHARGE_SELECT} WHERE c.patient_id = ? ORDER BY c.id`, pid) : [];
+  const imgs = seeImg ? all(`${IMAGE_SELECT} WHERE i.patient_id = ? AND i.visit_id IS NOT NULL ORDER BY i.id`, pid) : [];
+  const NOTE_FIELDS = ['complaint', 'diagnosis', 'treatment', 'teeth', 'notes'];
+  const visitOut = (v) => {
+    const o = { id: v.id, visit_date: v.visit_date, dentist_id: v.dentist_id, dentist_name: v.dentist_name, appointment_id: v.appointment_id,
+      payments: pays.filter((y) => y.visit_id === v.id), charges: chgs.filter((c) => c.visit_id === v.id), images: imgs.filter((i) => i.visit_id === v.id) };
+    if (seeNotes) for (const k of NOTE_FIELDS) o[k] = v[k];
+    return o;
+  };
+  const visitByAppt = new Map(visits.filter((v) => v.appointment_id).map((v) => [v.appointment_id, v]));
+  const today = localDate();
+  const upcoming = []; const entries = [];
+  for (const a of appts) {
+    const v = visitByAppt.get(a.id);
+    if (!v && a.status === 'scheduled' && a.start_at.slice(0, 10) >= today) { upcoming.push(a); continue; }
+    entries.push({ date: a.start_at, appointment: a, visit: v ? visitOut(v) : null });
+  }
+  const apptIds = new Set(appts.map((a) => a.id));
+  for (const v of visits) if (!v.appointment_id || !apptIds.has(v.appointment_id)) entries.push({ date: v.visit_date, appointment: null, visit: visitOut(v) });
+  for (const y of pays) if (!y.visit_id) entries.push({ date: y.paid_on, payment: y });
+  for (const c of chgs) if (!c.visit_id) entries.push({ date: c.charged_on, charge: c });
+  entries.sort((a, b) => b.date.localeCompare(a.date));
+  upcoming.sort((a, b) => a.start_at.localeCompare(b.start_at));
+  return { upcoming, entries, total_paid_cents: seePay ? pays.reduce((s, y) => s + y.amount_cents, 0) : null, account: seePay ? accountOf(pid) : null };
+});
+
+// Everything the visit screen needs for one queue entry, filtered by what the user may see
+route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
+  const id = intId(ctx.params.id);
+  const appointment = get(`${APPT_SELECT} WHERE a.id = ?`, id);
+  if (!appointment) throw new HttpError(404, 'This visit no longer exists.');
+  const v = get(`${VISIT_SELECT} WHERE v.appointment_id = ?`, id);
+  return {
+    appointment,
+    patient: getPatient(appointment.patient_id),
+    visit: v && can(ctx.user, 'visits.read') ? v : null,
+    visit_exists: !!v,
+    payments: v && can(ctx.user, 'payments.read') ? all(`${PAYMENT_SELECT} WHERE y.visit_id = ? ORDER BY y.id`, v.id) : [],
+    charges: v && can(ctx.user, 'payments.read') ? all(`${CHARGE_SELECT} WHERE c.visit_id = ? ORDER BY c.id`, v.id) : [],
+    account: can(ctx.user, 'payments.read') ? accountOf(appointment.patient_id) : null,
+    images: v && can(ctx.user, 'images.read') ? all(`${IMAGE_SELECT} WHERE i.visit_id = ? ORDER BY i.id`, v.id) : [],
+  };
+});
+
+// Save the doctor's notes for this visit (creates the visit if needed)
+route('PUT', '/api/appointments/:id/visit', 'visits.write', async (ctx) => {
+  const apptId = intId(ctx.params.id);
+  const b = await ctx.body();
+  const v0 = ensureVisit(apptId, ctx.user);
+  // Fields that were not sent keep their current value
+  const merged = {};
+  for (const k of ['visit_date', 'complaint', 'diagnosis', 'treatment', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
+  const v = cleanVisit(merged);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, diagnosis = ?, treatment = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
+  audit(ctx.user, 'visit.update', 'patient', v0.patient_id, `Visit notes ${v.visit_date} for ${patientName(v0.patient_id)}`);
+  broadcast(ctx.user, { type: 'visit', action: 'updated', id: v0.id, patient_id: v0.patient_id, summary: `saved visit notes for ${patientName(v0.patient_id)}` });
+  return get(`${VISIT_SELECT} WHERE v.id = ?`, v0.id);
+});
+
+route('POST', '/api/patients/:id/visits', 'visits.write', async (ctx) => {
+  const pid = intId(ctx.params.id);
+  getPatient(pid);
+  const v = cleanVisit(await ctx.body());
+  const now = nowIso();
+  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, diagnosis, treatment, teeth, notes, dentist_id, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth,
+  v.notes, v.dentist_id, ctx.user.id, now, now).lastInsertRowid);
+  audit(ctx.user, 'visit.create', 'patient', pid, `Visit ${v.visit_date} for ${patientName(pid)}`);
+  broadcast(ctx.user, { type: 'visit', action: 'created', id, patient_id: pid, summary: `added a visit note for ${patientName(pid)}` });
+  return get(`${VISIT_SELECT} WHERE v.id = ?`, id);
+});
+
+route('PUT', '/api/visits/:id', 'visits.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM visits WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Visit not found.');
+  const v = cleanVisit(await ctx.body());
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, diagnosis = ?, treatment = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth, v.notes, v.dentist_id, nowIso(), id);
+  audit(ctx.user, 'visit.update', 'patient', old.patient_id, `Visit ${v.visit_date} for ${patientName(old.patient_id)}`);
+  broadcast(ctx.user, { type: 'visit', action: 'updated', id, patient_id: old.patient_id, summary: `updated a visit note for ${patientName(old.patient_id)}` });
+  return get(`${VISIT_SELECT} WHERE v.id = ?`, id);
+});
+
+route('DELETE', '/api/visits/:id', 'visits.delete', (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM visits WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Visit not found.');
+  run(`DELETE FROM visits WHERE id = ?`, id);
+  audit(ctx.user, 'visit.delete', 'patient', old.patient_id, `Visit ${old.visit_date} for ${patientName(old.patient_id)}`);
+  broadcast(ctx.user, { type: 'visit', action: 'deleted', id, patient_id: old.patient_id, summary: `deleted a visit note for ${patientName(old.patient_id)}` });
+});
+
+// ---------------------------------------------------------------------------
+// API: doctor's notes (running clinical notes on a patient, not tied to one visit)
+// Only the author of a note (or an admin) may edit or delete it.
+// ---------------------------------------------------------------------------
+const NOTE_SELECT = `SELECT n.*, u.full_name AS author_name, u.role AS author_role
+                     FROM doctor_notes n LEFT JOIN users u ON u.id = n.author_id`;
+function ownNote(ctx) {
+  const n = get(`SELECT * FROM doctor_notes WHERE id = ?`, intId(ctx.params.id));
+  if (!n) throw new HttpError(404, 'Note not found.');
+  if (n.author_id !== ctx.user.id && ctx.user.role !== 'admin') {
+    throw new HttpError(403, 'Only the doctor who wrote this note (or an administrator) can change it.');
+  }
+  return n;
+}
+
+route('GET', '/api/patients/:id/notes', 'notes.read', (ctx) =>
+  all(`${NOTE_SELECT} WHERE n.patient_id = ? ORDER BY n.pinned DESC, n.created_at DESC, n.id DESC`, intId(ctx.params.id)));
+
+route('POST', '/api/patients/:id/notes', 'notes.write', async (ctx) => {
+  const pid = intId(ctx.params.id);
+  getPatient(pid);
+  const b = await ctx.body();
+  const body = required(b.body, 'Note', 20000);
+  const now = nowIso();
+  const id = Number(run(`INSERT INTO doctor_notes (patient_id, body, pinned, author_id, created_at, updated_at) VALUES (?,?,?,?,?,?)`,
+    pid, body, b.pinned ? 1 : 0, ctx.user.id, now, now).lastInsertRowid);
+  audit(ctx.user, 'note.create', 'patient', pid, `Doctor's note for ${patientName(pid)}`);
+  broadcast(ctx.user, { type: 'note', action: 'created', id, patient_id: pid, summary: `added a doctor's note for ${patientName(pid)}` });
+  return get(`${NOTE_SELECT} WHERE n.id = ?`, id);
+});
+
+route('PUT', '/api/notes/:id', 'notes.write', async (ctx) => {
+  const n = ownNote(ctx);
+  const b = await ctx.body();
+  const body = b.body !== undefined ? required(b.body, 'Note', 20000) : n.body;
+  const pinned = b.pinned !== undefined ? (b.pinned ? 1 : 0) : n.pinned;
+  // Pinning alone is not an edit of the text, so it does not mark the note as "edited"
+  const updated = body !== n.body ? nowIso() : n.updated_at;
+  run(`UPDATE doctor_notes SET body = ?, pinned = ?, updated_at = ? WHERE id = ?`, body, pinned, updated, n.id);
+  audit(ctx.user, 'note.update', 'patient', n.patient_id, `Doctor's note for ${patientName(n.patient_id)}`);
+  broadcast(ctx.user, { type: 'note', action: 'updated', id: n.id, patient_id: n.patient_id, summary: `updated a doctor's note for ${patientName(n.patient_id)}` });
+  return get(`${NOTE_SELECT} WHERE n.id = ?`, n.id);
+});
+
+route('DELETE', '/api/notes/:id', 'notes.write', (ctx) => {
+  const n = ownNote(ctx);
+  run(`DELETE FROM doctor_notes WHERE id = ?`, n.id);
+  audit(ctx.user, 'note.delete', 'patient', n.patient_id, `Doctor's note for ${patientName(n.patient_id)}`);
+  broadcast(ctx.user, { type: 'note', action: 'deleted', id: n.id, patient_id: n.patient_id, summary: `deleted a doctor's note for ${patientName(n.patient_id)}` });
+});
+
+// ---------------------------------------------------------------------------
+// File upload helpers (shared by clinical images and the old records archive)
+// The body is the raw file; details travel in headers, so no multipart parser is needed.
+// ---------------------------------------------------------------------------
+const UPLOAD_TYPES = {
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif',
+  'image/bmp': '.bmp', 'image/tiff': '.tif', 'application/pdf': '.pdf',
+};
+function header(ctx, name, max) {
+  const v = ctx.req.headers[name];
+  if (!v) return null;
+  try { return str(decodeURIComponent(String(v)), max); } catch { return null; }
+}
+async function receiveUpload(ctx, dir) {
+  const mime = String(ctx.req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const ext = UPLOAD_TYPES[mime];
+  if (!ext) throw new HttpError(415, 'Only photos (JPG, PNG, WEBP, GIF, BMP, TIFF) and PDF files can be uploaded.');
+  const buf = await readBody(ctx.req, MAX_UPLOAD);
+  if (!buf.length) throw new HttpError(400, 'The file is empty.');
+  await fsp.mkdir(dir, { recursive: true });
+  const stored = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  await fsp.writeFile(path.join(dir, stored), buf);
+  return { stored, mime, size: buf.length };
+}
+async function sendStoredFile(ctx, file, row, fallbackName) {
+  let stat;
+  try { stat = await fsp.stat(file); } catch { throw new HttpError(404, 'The file is missing from disk.'); }
+  const fname = (row.original_name || `${fallbackName}${UPLOAD_TYPES[row.mime] || ''}`).replace(/["\r\n\\]/g, '_');
+  ctx.res.writeHead(200, {
+    'Content-Type': row.mime,
+    'Content-Length': stat.size,
+    'Cache-Control': 'private, max-age=86400',
+    'Content-Disposition': `${ctx.query.download ? 'attachment' : 'inline'}; filename="${fname.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(fname)}`,
+  });
+  fs.createReadStream(file).pipe(ctx.res);
+}
+
+// ---------------------------------------------------------------------------
+// API: clinical images (photos and X-rays taken at the clinic)
+// ---------------------------------------------------------------------------
+const IMAGE_SELECT = `SELECT i.id, i.patient_id, i.visit_id, i.original_name, i.mime, i.size, i.category, i.tooth, i.caption,
+                        i.created_at, u.full_name AS uploaded_by_name
+                      FROM images i LEFT JOIN users u ON u.id = i.uploaded_by`;
+
+route('GET', '/api/patients/:id/images', 'images.read', (ctx) =>
+  all(`${IMAGE_SELECT} WHERE i.patient_id = ? ORDER BY i.created_at DESC, i.id DESC`, intId(ctx.params.id)));
+
+route('POST', '/api/patients/:id/images', 'images.write', async (ctx) => {
+  const pid = intId(ctx.params.id);
+  getPatient(pid);
+  const apptId = header(ctx, 'x-appointment-id', 20);
+  const visitId = apptId ? ensureVisit(intId(apptId), ctx.user, pid).id : null;   // photo taken during a visit
+  const f = await receiveUpload(ctx, path.join(UPLOAD_DIR, String(pid)));
+  const category = header(ctx, 'x-category', 50) || 'Other';
+  const id = Number(run(`INSERT INTO images (patient_id, visit_id, stored_name, original_name, mime, size, category, tooth, caption, uploaded_by, created_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?)`, pid, visitId, f.stored, header(ctx, 'x-filename', 255), f.mime, f.size,
+  category, header(ctx, 'x-tooth', 100), header(ctx, 'x-caption', 500), ctx.user.id, nowIso()).lastInsertRowid);
+  audit(ctx.user, 'image.upload', 'patient', pid, `${category} image for ${patientName(pid)}`);
+  broadcast(ctx.user, { type: 'image', action: 'created', id, patient_id: pid, summary: `added an image to ${patientName(pid)}'s file` });
+  return get(`${IMAGE_SELECT} WHERE i.id = ?`, id);
+});
+
+route('GET', '/api/images/:id/file', 'images.read', async (ctx) => {
+  const img = get(`SELECT * FROM images WHERE id = ?`, intId(ctx.params.id));
+  if (!img) throw new HttpError(404, 'Image not found.');
+  await sendStoredFile(ctx, path.join(UPLOAD_DIR, String(img.patient_id), path.basename(img.stored_name)), img, `image-${img.id}`);
+});
+
+route('PUT', '/api/images/:id', 'images.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const img = get(`SELECT * FROM images WHERE id = ?`, id);
+  if (!img) throw new HttpError(404, 'Image not found.');
+  const b = await ctx.body();
+  run(`UPDATE images SET category = ?, tooth = ?, caption = ? WHERE id = ?`,
+    str(b.category, 50) || 'Other', str(b.tooth, 100), str(b.caption, 500), id);
+  audit(ctx.user, 'image.update', 'patient', img.patient_id, `Image #${id} details for ${patientName(img.patient_id)}`);
+  broadcast(ctx.user, { type: 'image', action: 'updated', id, patient_id: img.patient_id, summary: `edited an image in ${patientName(img.patient_id)}'s file` });
+  return get(`${IMAGE_SELECT} WHERE i.id = ?`, id);
+});
+
+route('DELETE', '/api/images/:id', 'images.delete', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const img = get(`SELECT * FROM images WHERE id = ?`, id);
+  if (!img) throw new HttpError(404, 'Image not found.');
+  run(`DELETE FROM images WHERE id = ?`, id);
+  await fsp.rm(path.join(UPLOAD_DIR, String(img.patient_id), path.basename(img.stored_name)), { force: true });
+  audit(ctx.user, 'image.delete', 'patient', img.patient_id, `${img.category || 'Image'} (${img.original_name || id}) from ${patientName(img.patient_id)}`);
+  broadcast(ctx.user, { type: 'image', action: 'deleted', id, patient_id: img.patient_id, summary: `removed an image from ${patientName(img.patient_id)}'s file` });
+});
+
+// ---------------------------------------------------------------------------
+// API: old records archive (main menu "Old records"). Pictures/scans of old paper files.
+// Viewing needs records.read (admin, dentist, assistant); uploading, editing and deleting are admin-only.
+// ---------------------------------------------------------------------------
+const RECORD_SELECT = `SELECT r.id, r.patient_id, r.patient_name, r.original_name, r.mime, r.size, r.category, r.record_date,
+                         r.caption, r.created_at, r.updated_at, u.full_name AS uploaded_by_name,
+                         p.first_name, p.last_name, p.file_no
+                       FROM old_records r LEFT JOIN patients p ON p.id = r.patient_id LEFT JOIN users u ON u.id = r.uploaded_by`;
+const recordOwner = (r) => (r.patient_id ? patientName(r.patient_id) : `"${r.patient_name}" (not linked)`);
+
+// Either link to a registered patient, or give the name written on the record.
+function recordPatient(patientId, patientName) {
+  if (patientId) { const id = intId(patientId); getPatient(id); return { patient_id: id, patient_name: null }; }
+  const name = str(patientName, 200);
+  if (!name) throw new HttpError(400, 'Choose a registered patient or type the name written on the record.');
+  return { patient_id: null, patient_name: name };
+}
+
+route('GET', '/api/records', 'records.read', (ctx) => {
+  const q = String(ctx.query.q || '').trim().slice(0, 100);
+  const like = likeTerm(q);
+  const pid = ctx.query.patient_id ? intId(ctx.query.patient_id) : null;
+  const unlinked = ctx.query.unlinked === '1' ? 1 : 0;
+  const limit = Math.min(Math.max(Number(ctx.query.limit) || 600, 1), 2000);
+  // Grouped by patient (alphabetical), then newest document first, undated last, pages in upload order
+  return all(`${RECORD_SELECT}
+    WHERE (?1 IS NULL OR r.patient_id = ?1) AND (?2 = 0 OR r.patient_id IS NULL)
+      AND (?3 = '' OR r.patient_name LIKE ?4 ESCAPE '\\' OR p.first_name LIKE ?4 ESCAPE '\\' OR p.last_name LIKE ?4 ESCAPE '\\'
+           OR (p.first_name || ' ' || p.last_name) LIKE ?4 ESCAPE '\\' OR p.file_no LIKE ?4 ESCAPE '\\'
+           OR r.caption LIKE ?4 ESCAPE '\\' OR r.category LIKE ?4 ESCAPE '\\')
+    ORDER BY COALESCE(p.last_name || ' ' || p.first_name, r.patient_name) COLLATE NOCASE, r.patient_id,
+             r.record_date IS NULL, r.record_date DESC, r.id ASC
+    LIMIT ?5`, pid, unlinked, q, like, limit);
+});
+
+route('POST', '/api/records', 'records.write', async (ctx) => {
+  const who = recordPatient(header(ctx, 'x-patient-id', 20), header(ctx, 'x-patient-name', 200));
+  const recordDate = header(ctx, 'x-record-date', 10);
+  if (recordDate && !isDate(recordDate)) throw new HttpError(400, 'The record date is not a valid date.');
+  const f = await receiveUpload(ctx, RECORDS_DIR);
+  const category = header(ctx, 'x-category', 60) || 'Other';
+  const now = nowIso();
+  const id = Number(run(`INSERT INTO old_records (patient_id, patient_name, stored_name, original_name, mime, size, category, record_date, caption, uploaded_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, who.patient_id, who.patient_name, f.stored, header(ctx, 'x-filename', 255),
+  f.mime, f.size, category, recordDate, header(ctx, 'x-caption', 500), ctx.user.id, now, now).lastInsertRowid);
+  const owner = recordOwner(who);
+  audit(ctx.user, 'record.upload', who.patient_id ? 'patient' : 'record', who.patient_id || id, `${category} for ${owner}`);
+  broadcast(ctx.user, { type: 'record', action: 'created', id, patient_id: who.patient_id, summary: `added an old record page for ${owner}` });
+  return get(`${RECORD_SELECT} WHERE r.id = ?`, id);
+});
+
+route('GET', '/api/records/:id/file', 'records.read', async (ctx) => {
+  const r = get(`SELECT * FROM old_records WHERE id = ?`, intId(ctx.params.id));
+  if (!r) throw new HttpError(404, 'Record not found.');
+  await sendStoredFile(ctx, path.join(RECORDS_DIR, path.basename(r.stored_name)), r, `old-record-${r.id}`);
+});
+
+route('PUT', '/api/records/:id', 'records.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM old_records WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Record not found.');
+  const b = await ctx.body();
+  const who = recordPatient(b.patient_id, b.patient_name);
+  const recordDate = str(b.record_date, 10);
+  if (recordDate && !isDate(recordDate)) throw new HttpError(400, 'The record date is not a valid date.');
+  run(`UPDATE old_records SET patient_id = ?, patient_name = ?, category = ?, record_date = ?, caption = ?, updated_at = ? WHERE id = ?`,
+    who.patient_id, who.patient_name, str(b.category, 60) || 'Other', recordDate, str(b.caption, 500), nowIso(), id);
+  const relinked = old.patient_id !== who.patient_id ? ` (was ${recordOwner(old)})` : '';
+  audit(ctx.user, 'record.update', who.patient_id ? 'patient' : 'record', who.patient_id || id, `Old record #${id} for ${recordOwner(who)}${relinked}`);
+  broadcast(ctx.user, { type: 'record', action: 'updated', id, patient_id: who.patient_id, summary: `updated an old record page for ${recordOwner(who)}` });
+  return get(`${RECORD_SELECT} WHERE r.id = ?`, id);
+});
+
+route('DELETE', '/api/records/:id', 'records.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const r = get(`SELECT * FROM old_records WHERE id = ?`, id);
+  if (!r) throw new HttpError(404, 'Record not found.');
+  run(`DELETE FROM old_records WHERE id = ?`, id);
+  await fsp.rm(path.join(RECORDS_DIR, path.basename(r.stored_name)), { force: true });
+  audit(ctx.user, 'record.delete', r.patient_id ? 'patient' : 'record', r.patient_id || id, `${r.category || 'Old record'} (${r.original_name || id}) for ${recordOwner(r)}`);
+  broadcast(ctx.user, { type: 'record', action: 'deleted', id, patient_id: r.patient_id, summary: `deleted an old record page for ${recordOwner(r)}` });
+});
+
+// ---------------------------------------------------------------------------
+// API: payments and editable payment options
+// Reading: admin, dentist, secretary. Recording: admin, secretary.
+// Correcting/deleting a payment and editing the payment options/currency: admin only.
+// ---------------------------------------------------------------------------
+const getSetting = (key, fallback = '') => { const r = get(`SELECT value FROM settings WHERE key = ?`, key); return r ? r.value : fallback; };
+const setSetting = (key, value) => run(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value);
+
+// "1,500.50" -> 150050 cents
+function parseAmount(v) {
+  const s = String(v ?? '').replace(/[\s,]/g, '');
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) throw new HttpError(400, 'Enter the amount as a number, e.g. 1500 or 1500.50');
+  const cents = Math.round(Number(s) * 100);
+  if (cents <= 0) throw new HttpError(400, 'The amount must be more than zero.');
+  if (cents > 100000000000) throw new HttpError(400, 'The amount is too large.');
+  return cents;
+}
+const fmtCents = (c) => `${getSetting('currency')} ${(c / 100).toFixed(2)}`.trim();
+
+const METHOD_SELECT = `SELECT m.*, (SELECT COUNT(*) FROM payments y WHERE y.method_id = m.id) AS used FROM payment_methods m`;
+route('GET', '/api/payment-settings', 'payments.read', () => ({
+  currency: getSetting('currency'),
+  methods: all(`${METHOD_SELECT} ORDER BY m.sort, m.name COLLATE NOCASE`),
+}));
+
+route('PUT', '/api/payment-settings', 'payments.options', async (ctx) => {
+  const b = await ctx.body();
+  const currency = str(b.currency, 10) || '';
+  setSetting('currency', currency);
+  audit(ctx.user, 'payments.settings', null, null, `Currency set to "${currency}"`);
+  broadcast(ctx.user, { type: 'payment-options', action: 'updated', summary: 'changed the payment currency' });
+});
+
+route('POST', '/api/payment-methods', 'payments.options', async (ctx) => {
+  const name = required((await ctx.body()).name, 'Option name', 60);
+  if (get(`SELECT id FROM payment_methods WHERE name = ?`, name)) throw new HttpError(409, 'That payment option already exists.');
+  const sort = get(`SELECT COALESCE(MAX(sort), -1) + 1 AS s FROM payment_methods`).s;
+  const id = Number(run(`INSERT INTO payment_methods (name, sort, created_at) VALUES (?,?,?)`, name, sort, nowIso()).lastInsertRowid);
+  audit(ctx.user, 'payments.option.create', null, id, `Added payment option "${name}"`);
+  broadcast(ctx.user, { type: 'payment-options', action: 'created', id, summary: `added the payment option "${name}"` });
+  return get(`${METHOD_SELECT} WHERE m.id = ?`, id);
+});
+
+route('PUT', '/api/payment-methods/:id', 'payments.options', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const m = get(`SELECT * FROM payment_methods WHERE id = ?`, id);
+  if (!m) throw new HttpError(404, 'Payment option not found.');
+  const b = await ctx.body();
+  const name = b.name !== undefined ? required(b.name, 'Option name', 60) : m.name;
+  if (get(`SELECT id FROM payment_methods WHERE name = ? AND id <> ?`, name, id)) throw new HttpError(409, 'That payment option already exists.');
+  const active = b.active !== undefined ? (b.active ? 1 : 0) : m.active;
+  const sort = b.sort !== undefined ? Math.trunc(Number(b.sort) || 0) : m.sort;
+  tx(() => {
+    run(`UPDATE payment_methods SET name = ?, active = ?, sort = ? WHERE id = ?`, name, active, sort, id);
+    if (name !== m.name) run(`UPDATE payments SET method_name = ? WHERE method_id = ?`, name, id);   // a rename applies to past payments too
+  });
+  const what = [name !== m.name && `renamed "${m.name}" → "${name}"`, active !== m.active && (active ? `showed "${name}"` : `hid "${name}"`)].filter(Boolean);
+  audit(ctx.user, 'payments.option.update', null, id, what.join(', ') || `Payment option "${name}"`);
+  broadcast(ctx.user, { type: 'payment-options', action: 'updated', id, summary: `changed payment options (${what.join(', ') || name})` });
+  return get(`${METHOD_SELECT} WHERE m.id = ?`, id);
+});
+
+route('DELETE', '/api/payment-methods/:id', 'payments.options', (ctx) => {
+  const id = intId(ctx.params.id);
+  const m = get(`${METHOD_SELECT} WHERE m.id = ?`, id);
+  if (!m) throw new HttpError(404, 'Payment option not found.');
+  if (m.used) throw new HttpError(409, `"${m.name}" has been used for ${m.used} payment(s), so it can't be deleted. Hide it instead.`);
+  run(`DELETE FROM payment_methods WHERE id = ?`, id);
+  audit(ctx.user, 'payments.option.delete', null, id, `Deleted payment option "${m.name}"`);
+  broadcast(ctx.user, { type: 'payment-options', action: 'deleted', id, summary: `deleted the payment option "${m.name}"` });
+});
+
+function cleanPayment(b) {
+  const paid_on = required(b.paid_on, 'Payment date', 10);
+  if (!isDate(paid_on)) throw new HttpError(400, 'The payment date is not a valid date.');
+  const method = b.method_id ? get(`SELECT * FROM payment_methods WHERE id = ?`, intId(b.method_id)) : null;
+  if (!method) throw new HttpError(400, 'Choose how the patient paid.');
+  return {
+    paid_on, amount_cents: parseAmount(b.amount), method_id: method.id, method_name: method.name,
+    description: str(b.description, 300), reference: str(b.reference, 100),
+  };
+}
+const PAYMENT_SELECT = `SELECT y.*, p.first_name, p.last_name, p.file_no, u.full_name AS received_by_name
+                        FROM payments y JOIN patients p ON p.id = y.patient_id LEFT JOIN users u ON u.id = y.received_by`;
+
+// ?patient_id=  or  ?from=YYYY-MM-DD&to=YYYY-MM-DD (default: today). Returns the rows plus totals per option.
+route('GET', '/api/payments', 'payments.read', (ctx) => {
+  let rows;
+  if (ctx.query.patient_id) {
+    rows = all(`${PAYMENT_SELECT} WHERE y.patient_id = ? ORDER BY y.paid_on DESC, y.id DESC`, intId(ctx.query.patient_id));
+  } else {
+    const from = ctx.query.from || localDate(); const to = ctx.query.to || from;
+    if (!isDate(from) || !isDate(to)) throw new HttpError(400, 'Invalid date.');
+    rows = all(`${PAYMENT_SELECT} WHERE y.paid_on BETWEEN ? AND ? ORDER BY y.paid_on DESC, y.id DESC LIMIT 5000`, from, to);
+  }
+  const byMethod = {};
+  for (const r of rows) byMethod[r.method_name] = (byMethod[r.method_name] || 0) + r.amount_cents;
+  return {
+    payments: rows,
+    total_cents: rows.reduce((s, r) => s + r.amount_cents, 0),
+    by_method: Object.entries(byMethod).map(([name, cents]) => ({ name, cents })).sort((a, b) => b.cents - a.cents),
+  };
+});
+
+route('POST', '/api/payments', 'payments.write', async (ctx) => {
+  const b = await ctx.body();
+  const pid = intId(b.patient_id);
+  getPatient(pid);
+  const y = cleanPayment(b);
+  if (!get(`SELECT active FROM payment_methods WHERE id = ?`, y.method_id).active) throw new HttpError(400, `"${y.method_name}" is no longer offered. Choose another option.`);
+  const visitId = b.appointment_id ? ensureVisit(intId(b.appointment_id), ctx.user, pid).id : null;   // paid during a visit
+  const now = nowIso();
+  const id = Number(run(`INSERT INTO payments (patient_id, visit_id, paid_on, amount_cents, method_id, method_name, description, reference, received_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?)`, pid, visitId, y.paid_on, y.amount_cents, y.method_id, y.method_name, y.description, y.reference,
+  ctx.user.id, now, now).lastInsertRowid);
+  const what = `${fmtCents(y.amount_cents)} by ${y.method_name} from ${patientName(pid)}`;
+  audit(ctx.user, 'payment.create', 'patient', pid, `Received ${what}${y.description ? ` for ${y.description}` : ''}`);
+  broadcast(ctx.user, { type: 'payment', action: 'created', id, patient_id: pid, summary: `recorded a payment of ${what}` });
+  return get(`${PAYMENT_SELECT} WHERE y.id = ?`, id);
+});
+
+route('PUT', '/api/payments/:id', 'payments.edit', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM payments WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Payment not found.');
+  const y = cleanPayment(await ctx.body());
+  run(`UPDATE payments SET paid_on = ?, amount_cents = ?, method_id = ?, method_name = ?, description = ?, reference = ?, updated_at = ? WHERE id = ?`,
+    y.paid_on, y.amount_cents, y.method_id, y.method_name, y.description, y.reference, nowIso(), id);
+  const changes = [old.amount_cents !== y.amount_cents && `amount ${fmtCents(old.amount_cents)} → ${fmtCents(y.amount_cents)}`,
+    old.method_name !== y.method_name && `option ${old.method_name} → ${y.method_name}`, old.paid_on !== y.paid_on && `date ${old.paid_on} → ${y.paid_on}`].filter(Boolean);
+  audit(ctx.user, 'payment.update', 'patient', old.patient_id, `Payment #${id} from ${patientName(old.patient_id)}: ${changes.join(', ') || 'details changed'}`);
+  broadcast(ctx.user, { type: 'payment', action: 'updated', id, patient_id: old.patient_id, summary: `corrected a payment from ${patientName(old.patient_id)}` });
+  return get(`${PAYMENT_SELECT} WHERE y.id = ?`, id);
+});
+
+route('DELETE', '/api/payments/:id', 'payments.edit', (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM payments WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Payment not found.');
+  run(`DELETE FROM payments WHERE id = ?`, id);
+  audit(ctx.user, 'payment.delete', 'patient', old.patient_id, `Deleted payment of ${fmtCents(old.amount_cents)} (${old.method_name}, ${old.paid_on}) from ${patientName(old.patient_id)}`);
+  broadcast(ctx.user, { type: 'payment', action: 'deleted', id, patient_id: old.patient_id, summary: `deleted a payment from ${patientName(old.patient_id)}` });
+});
+
+// ---------------------------------------------------------------------------
+// API: treatment costs (charges) and balances. Payments can be made in parts; the balance is what is left.
+// ---------------------------------------------------------------------------
+const CHARGE_SELECT = `SELECT c.*, p.first_name, p.last_name, p.file_no, u.full_name AS created_by_name
+                       FROM charges c JOIN patients p ON p.id = c.patient_id LEFT JOIN users u ON u.id = c.created_by`;
+function accountOf(pid) {
+  const charged = get(`SELECT COALESCE(SUM(amount_cents), 0) AS s FROM charges WHERE patient_id = ?`, pid).s;
+  const paid = get(`SELECT COALESCE(SUM(amount_cents), 0) AS s FROM payments WHERE patient_id = ?`, pid).s;
+  return { charged_cents: charged, paid_cents: paid, balance_cents: charged - paid };
+}
+function cleanCharge(b) {
+  const description = required(b.description, 'What the cost is for', 300);
+  return { amount_cents: parseAmount(b.amount), description };
+}
+
+route('POST', '/api/charges', 'charges.write', async (ctx) => {
+  const b = await ctx.body();
+  const pid = intId(b.patient_id);
+  getPatient(pid);
+  const c = cleanCharge(b);
+  const charged_on = b.charged_on && isDate(b.charged_on) ? b.charged_on : localDate();
+  const visitId = b.appointment_id ? ensureVisit(intId(b.appointment_id), ctx.user, pid).id : null;
+  const now = nowIso();
+  const id = Number(run(`INSERT INTO charges (patient_id, visit_id, charged_on, amount_cents, description, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?)`, pid, visitId, charged_on, c.amount_cents, c.description, ctx.user.id, now, now).lastInsertRowid);
+  audit(ctx.user, 'charge.create', 'patient', pid, `Cost ${fmtCents(c.amount_cents)} for ${c.description} (${patientName(pid)})`);
+  broadcast(ctx.user, { type: 'charge', action: 'created', id, patient_id: pid, summary: `set a treatment cost for ${patientName(pid)}` });
+  return get(`${CHARGE_SELECT} WHERE c.id = ?`, id);
+});
+
+route('PUT', '/api/charges/:id', 'charges.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM charges WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Cost not found.');
+  const c = cleanCharge(await ctx.body());
+  run(`UPDATE charges SET amount_cents = ?, description = ?, updated_at = ? WHERE id = ?`, c.amount_cents, c.description, nowIso(), id);
+  audit(ctx.user, 'charge.update', 'patient', old.patient_id, `Cost #${id} (${patientName(old.patient_id)}): ${fmtCents(old.amount_cents)} → ${fmtCents(c.amount_cents)}, ${c.description}`);
+  broadcast(ctx.user, { type: 'charge', action: 'updated', id, patient_id: old.patient_id, summary: `corrected a treatment cost for ${patientName(old.patient_id)}` });
+  return get(`${CHARGE_SELECT} WHERE c.id = ?`, id);
+});
+
+route('DELETE', '/api/charges/:id', 'charges.write', (ctx) => {
+  const id = intId(ctx.params.id);
+  const old = get(`SELECT * FROM charges WHERE id = ?`, id);
+  if (!old) throw new HttpError(404, 'Cost not found.');
+  run(`DELETE FROM charges WHERE id = ?`, id);
+  audit(ctx.user, 'charge.delete', 'patient', old.patient_id, `Deleted cost ${fmtCents(old.amount_cents)} for ${old.description} (${patientName(old.patient_id)})`);
+  broadcast(ctx.user, { type: 'charge', action: 'deleted', id, patient_id: old.patient_id, summary: `removed a treatment cost for ${patientName(old.patient_id)}` });
+});
+
+// Everyone who still owes money, largest balance first (for the Payments page)
+route('GET', '/api/balances', 'payments.read', () => all(`
+  SELECT p.id, p.file_no, p.first_name, p.last_name, p.phone, c.s AS charged_cents, COALESCE(y.s, 0) AS paid_cents,
+         c.s - COALESCE(y.s, 0) AS balance_cents, y.last_paid
+  FROM patients p
+  JOIN (SELECT patient_id, SUM(amount_cents) AS s FROM charges GROUP BY patient_id) c ON c.patient_id = p.id
+  LEFT JOIN (SELECT patient_id, SUM(amount_cents) AS s, MAX(paid_on) AS last_paid FROM payments GROUP BY patient_id) y ON y.patient_id = p.id
+  WHERE c.s - COALESCE(y.s, 0) > 0
+  ORDER BY balance_cents DESC LIMIT 500`));
+
+// ---------------------------------------------------------------------------
+// API: appointments & today's queue
+// ---------------------------------------------------------------------------
+const APPT_STATUSES = ['scheduled', 'waiting', 'in_chair', 'done', 'cancelled', 'no_show'];
+const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, d.full_name AS dentist_name
+                     FROM appointments a JOIN patients p ON p.id = a.patient_id LEFT JOIN users d ON d.id = a.dentist_id`;
+
+route('GET', '/api/appointments', 'appointments.read', (ctx) => {
+  if (ctx.query.patient_id) {
+    return all(`${APPT_SELECT} WHERE a.patient_id = ? ORDER BY a.start_at DESC`, intId(ctx.query.patient_id));
+  }
+  const date = ctx.query.date || localDate();
+  if (!isDate(date)) throw new HttpError(400, 'Invalid date.');
+  return all(`${APPT_SELECT} WHERE a.start_at BETWEEN ? AND ? ORDER BY a.start_at, a.id`, `${date}T00:00`, `${date}T23:59`);
+});
+
+route('POST', '/api/appointments', 'appointments.write', async (ctx) => {
+  const b = await ctx.body();
+  const pid = intId(b.patient_id);
+  getPatient(pid);
+  const start_at = b.start_at === 'now' ? localDateTime() : required(b.start_at, 'Date and time', 16);
+  if (!isDateTime(start_at)) throw new HttpError(400, 'Invalid date/time.');
+  const status = b.status && APPT_STATUSES.includes(b.status) ? b.status : 'scheduled';
+  const duration = Math.min(Math.max(Number(b.duration_min) || 30, 5), 480);
+  const now = nowIso();
+  const id = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?)`, pid, start_at, duration, b.dentist_id ? intId(b.dentist_id) : null,
+  str(b.reason, 300), status, ctx.user.id, now, now).lastInsertRowid);
+  const what = status === 'waiting' ? 'checked in' : `booked ${start_at.replace('T', ' ')} for`;
+  audit(ctx.user, 'appointment.create', 'patient', pid, `${what} ${patientName(pid)}`);
+  broadcast(ctx.user, { type: 'appointment', action: 'created', id, patient_id: pid, summary: `${what} ${patientName(pid)}` });
+  return get(`${APPT_SELECT} WHERE a.id = ?`, id);
+});
+
+route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const a = get(`SELECT * FROM appointments WHERE id = ?`, id);
+  if (!a) throw new HttpError(404, 'Appointment not found.');
+  const b = await ctx.body();
+  const status = b.status !== undefined ? b.status : a.status;
+  if (!APPT_STATUSES.includes(status)) throw new HttpError(400, 'Invalid status.');
+  const start_at = b.start_at !== undefined ? required(b.start_at, 'Date and time', 16) : a.start_at;
+  if (!isDateTime(start_at)) throw new HttpError(400, 'Invalid date/time.');
+  const duration = b.duration_min !== undefined ? Math.min(Math.max(Number(b.duration_min) || 30, 5), 480) : a.duration_min;
+  const dentist = b.dentist_id !== undefined ? (b.dentist_id ? intId(b.dentist_id) : null) : a.dentist_id;
+  const reason = b.reason !== undefined ? str(b.reason, 300) : a.reason;
+  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, updated_at = ? WHERE id = ?`,
+    status, start_at, duration, dentist, reason, nowIso(), id);
+  const label = { scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'moved to the chair', done: 'finished', cancelled: 'cancelled', no_show: 'marked as no-show' };
+  const summary = status !== a.status ? `${label[status]}: ${patientName(a.patient_id)}` : `changed an appointment for ${patientName(a.patient_id)}`;
+  audit(ctx.user, 'appointment.update', 'patient', a.patient_id, summary);
+  broadcast(ctx.user, { type: 'appointment', action: 'updated', id, patient_id: a.patient_id, summary });
+  return get(`${APPT_SELECT} WHERE a.id = ?`, id);
+});
+
+route('DELETE', '/api/appointments/:id', 'appointments.write', (ctx) => {
+  const id = intId(ctx.params.id);
+  const a = get(`SELECT * FROM appointments WHERE id = ?`, id);
+  if (!a) throw new HttpError(404, 'Appointment not found.');
+  run(`DELETE FROM appointments WHERE id = ?`, id);
+  audit(ctx.user, 'appointment.delete', 'patient', a.patient_id, `${a.start_at} for ${patientName(a.patient_id)}`);
+  broadcast(ctx.user, { type: 'appointment', action: 'deleted', id, patient_id: a.patient_id, summary: `removed an appointment for ${patientName(a.patient_id)}` });
+});
+
+// ---------------------------------------------------------------------------
+// API: dashboard, audit log, server info
+// ---------------------------------------------------------------------------
+route('GET', '/api/stats', 'auth', () => {
+  const today = localDate();
+  const monthStart = `${today.slice(0, 7)}-01`;
+  return {
+    patients: get(`SELECT COUNT(*) AS n FROM patients`).n,
+    newThisMonth: get(`SELECT COUNT(*) AS n FROM patients WHERE created_at >= ?`, new Date(`${monthStart}T00:00`).toISOString()).n,
+    todayAppointments: get(`SELECT COUNT(*) AS n FROM appointments WHERE start_at BETWEEN ? AND ? AND status NOT IN ('cancelled','no_show')`,
+      `${today}T00:00`, `${today}T23:59`).n,
+    waiting: get(`SELECT COUNT(*) AS n FROM appointments WHERE start_at BETWEEN ? AND ? AND status = 'waiting'`,
+      `${today}T00:00`, `${today}T23:59`).n,
+    images: get(`SELECT COUNT(*) AS n FROM images`).n,
+    onlineNow: new Set([...liveClients].map((c) => c.userId)).size,
+  };
+});
+
+route('GET', '/api/audit', 'audit.read', (ctx) => {
+  const limit = Math.min(Math.max(Number(ctx.query.limit) || 200, 1), 1000);
+  const q = String(ctx.query.q || '').trim().slice(0, 100);
+  return all(`SELECT * FROM audit_log WHERE ?1 = '' OR user_name LIKE ?2 ESCAPE '\\' OR action LIKE ?2 ESCAPE '\\' OR details LIKE ?2 ESCAPE '\\'
+              ORDER BY id DESC LIMIT ?3`, q, likeTerm(q), limit);
+});
+
+function lanAddresses() {
+  const out = [];
+  for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
+    for (const a of addrs || []) {
+      if (a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.')) out.push({ name, address: a.address });
+    }
+  }
+  return out;
+}
+route('GET', '/api/server-info', 'auth', () => ({
+  hostname: os.hostname(), port: CONFIG.port, addresses: lanAddresses(), version: VERSION,
+  dataDir: DATA_DIR, backupDir: BACKUP_DIR,
+}));
+
+// ---------------------------------------------------------------------------
+// Backups
+// ---------------------------------------------------------------------------
+const sqlQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+const stamp = () => { const d = new Date(); return `${localDate(d)}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`; };
+
+function dailyBackup() {
+  try {
+    const dir = path.join(BACKUP_DIR, 'daily');
+    fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(dir, `dentosense-${localDate()}.db`);
+    if (!fs.existsSync(target)) {
+      db.exec(`VACUUM INTO ${sqlQuote(target)}`);
+      console.log(`  Daily backup saved: ${target}`);
+    }
+    const files = fs.readdirSync(dir).filter((f) => /^dentosense-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
+    for (const f of files.slice(0, Math.max(0, files.length - CONFIG.dailyBackupsToKeep))) fs.rmSync(path.join(dir, f), { force: true });
+  } catch (e) { console.error('Daily backup failed:', e.message); }
+}
+
+route('GET', '/api/backups', 'backup.manage', async () => {
+  const list = [];
+  for (const sub of ['full', 'daily']) {
+    const dir = path.join(BACKUP_DIR, sub);
+    let names = [];
+    try { names = await fsp.readdir(dir); } catch { continue; }
+    for (const n of names) {
+      const s = await fsp.stat(path.join(dir, n)).catch(() => null);
+      if (s) list.push({ kind: sub, name: n, created: s.mtime.toISOString(), size: s.isFile() ? s.size : null });
+    }
+  }
+  return { backupDir: BACKUP_DIR, backups: list.sort((a, b) => b.created.localeCompare(a.created)) };
+});
+
+route('POST', '/api/backups', 'backup.manage', async (ctx) => {
+  const dir = path.join(BACKUP_DIR, 'full', `full-${stamp()}`);
+  await fsp.mkdir(dir, { recursive: true });
+  db.exec(`VACUUM INTO ${sqlQuote(path.join(dir, 'dentosense.db'))}`);
+  await fsp.cp(UPLOAD_DIR, path.join(dir, 'uploads'), { recursive: true });
+  audit(ctx.user, 'backup.create', null, null, dir);
+  return { path: dir };
+});
+
+route('GET', '/api/backups/download', 'backup.manage', async (ctx) => {
+  const tmp = path.join(os.tmpdir(), `dentosense-${crypto.randomBytes(6).toString('hex')}.db`);
+  db.exec(`VACUUM INTO ${sqlQuote(tmp)}`);
+  const stat = await fsp.stat(tmp);
+  audit(ctx.user, 'backup.download', null, null, 'Downloaded a copy of the database');
+  ctx.res.writeHead(200, {
+    'Content-Type': 'application/octet-stream', 'Content-Length': stat.size,
+    'Content-Disposition': `attachment; filename="dentosense-${stamp()}.db"`,
+  });
+  const stream = fs.createReadStream(tmp);
+  stream.pipe(ctx.res);
+  stream.on('close', () => fs.rm(tmp, { force: true }, () => { }));
+});
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((err) => {
+    const status = err instanceof HttpError ? err.status : 500;
+    if (status === 500) console.error(err);
+    if (res.headersSent) { res.destroy(); return; }
+    sendJson(res, status, { error: status === 500 ? 'Something went wrong on the server.' : err.message });
+  });
+});
+server.requestTimeout = 10 * 60 * 1000;   // allow big uploads on slow Wi-Fi
+
+function openBrowser(url) {
+  const cmd = process.platform === 'win32' ? `start "" "${url}"` : process.platform === 'darwin' ? `open "${url}"` : `xdg-open "${url}"`;
+  exec(cmd, () => { });
+}
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.log(`\n  DentoSense already seems to be running on port ${CONFIG.port}. Opening it in the browser.\n`);
+    if (CONFIG.openBrowser) openBrowser(`http://localhost:${CONFIG.port}`);
+    setTimeout(() => process.exit(0), 1500);
+  } else { console.error(err); process.exit(1); }
+});
+
+server.listen(CONFIG.port, '0.0.0.0', () => {
+  const line = '='.repeat(64);
+  console.log(`\n${line}\n  DentoSense ${VERSION} is running. KEEP THIS WINDOW OPEN.\n${line}`);
+  console.log(`\n  On this computer:      http://localhost:${CONFIG.port}`);
+  const addrs = lanAddresses();
+  if (addrs.length) {
+    console.log(`  On other computers, tablets and phones on the clinic network, open:`);
+    for (const a of addrs) console.log(`                         http://${a.address}:${CONFIG.port}    (${a.name})`);
+    console.log(`                         http://${os.hostname()}:${CONFIG.port}   (may also work)`);
+  } else {
+    console.log('  (No network connection found. Other computers cannot connect until this one joins the clinic network.)');
+  }
+  console.log(`\n  Data folder:   ${DATA_DIR}\n  Backups:       ${BACKUP_DIR}\n${line}\n`);
+  dailyBackup();
+  setInterval(dailyBackup, 3600 * 1000).unref();   // checks hourly, writes one copy per day
+  if (CONFIG.openBrowser) openBrowser(`http://localhost:${CONFIG.port}`);
+});
+
+function shutdown() {
+  console.log('\nShutting down DentoSense...');
+  for (const c of liveClients) { try { c.res.end(); } catch { } }
+  server.close();
+  try { db.close(); } catch { }
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

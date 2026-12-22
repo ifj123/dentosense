@@ -1,0 +1,8 @@
+# Clinic data: patient records and images must never be committed
+data/
+# Portable Node.js runtime (large, created by tools/make-portable.ps1)
+runtime/
+# Built release bundles
+dist/
+node_modules/
+*.log
