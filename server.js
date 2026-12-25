@@ -764,11 +764,27 @@ function assertOwnAppt(user, a) {
   const d = get(`SELECT full_name FROM users WHERE id = ?`, a.dentist_id);
   throw new HttpError(403, `This appointment is for ${d ? d.full_name : 'another dentist'}. Only they can open it.`);
 }
+const VISIT_STARTED = ['in_chair', 'payment', 'done'];
+// The dentist's part of a visit (notes, photos, cash costs) is written while the patient is in the chair; the front desk's
+// insurance amount may still be entered once the patient is back at the desk. The admin can correct a visit at any stage.
+function assertChairWindow(user, apptId, deskToo = false) {
+  if (user.role === 'admin') return;
+  const a = get(`SELECT * FROM appointments WHERE id = ?`, apptId);
+  if (!a) throw new HttpError(404, 'Appointment not found.');
+  assertOwnAppt(user, a);   // another dentist's patient: refused as before
+  if (!VISIT_STARTED.includes(a.status)) throw new HttpError(409, 'The dentist has not called this patient in yet. Visit details can be added once the patient is in the chair.');
+  if (a.status === 'in_chair' || (deskToo && a.status === 'payment')) return;
+  throw new HttpError(409, 'The patient has left the chair, so this visit can no longer be changed. Ask an administrator if something needs correcting.');
+}
+const isInsured = (pid) => String((get(`SELECT payer_type FROM patients WHERE id = ?`, pid) || {}).payer_type || '').startsWith('insurance');
+const chargeAppt = (c) => c.visit_id ? (get(`SELECT appointment_id FROM visits WHERE id = ?`, c.visit_id) || {}).appointment_id : null;
 function ensureVisit(apptId, user, patientId) {
   const a = get(`SELECT * FROM appointments WHERE id = ?`, apptId);
   if (!a) throw new HttpError(404, 'Appointment not found.');
   assertOwnAppt(user, a);
   if (patientId && a.patient_id !== patientId) throw new HttpError(400, 'That appointment belongs to another patient.');
+  // notes, costs, payments and photos belong to a visit, and a visit starts when the dentist calls the patient in
+  if (!VISIT_STARTED.includes(a.status)) throw new HttpError(409, 'The dentist has not called this patient in yet. Visit details can be added once the patient is in the chair.');
   let v = get(`SELECT * FROM visits WHERE appointment_id = ?`, apptId);
   if (!v) {
     const now = nowIso();
@@ -849,6 +865,7 @@ route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
 route('PUT', '/api/appointments/:id/visit', 'visits.write', async (ctx) => {
   const apptId = intId(ctx.params.id);
   const b = await ctx.body();
+  assertChairWindow(ctx.user, apptId);
   const v0 = ensureVisit(apptId, ctx.user);
   // Fields that were not sent keep their current value
   const merged = {};
@@ -997,6 +1014,7 @@ route('POST', '/api/patients/:id/images', 'images.write', async (ctx) => {
   const pid = intId(ctx.params.id);
   getPatient(pid);
   const apptId = header(ctx, 'x-appointment-id', 20);
+  if (apptId) assertChairWindow(ctx.user, intId(apptId));
   const visitId = apptId ? ensureVisit(intId(apptId), ctx.user, pid).id : null;   // photo taken during a visit
   const f = await receiveUpload(ctx, path.join(UPLOAD_DIR, String(pid)));
   const category = header(ctx, 'x-category', 50) || 'Other';
@@ -1229,7 +1247,11 @@ route('POST', '/api/payments', 'payments.write', async (ctx) => {
   getPatient(pid);
   const y = cleanPayment(b);
   if (!get(`SELECT active FROM payment_methods WHERE id = ?`, y.method_id).active) throw new HttpError(400, `"${y.method_name}" is no longer offered. Choose another option.`);
-  const visitId = b.appointment_id ? ensureVisit(intId(b.appointment_id), ctx.user, pid).id : null;   // paid during a visit
+  if (b.appointment_id) {   // paid during a visit: only once the dentist has returned the patient to the front desk
+    const st = (get(`SELECT status FROM appointments WHERE id = ?`, intId(b.appointment_id)) || {}).status;
+    if (st && !['payment', 'done'].includes(st)) throw new HttpError(409, 'Payment can be taken once the dentist returns the patient to the front desk.');
+  }
+  const visitId = b.appointment_id ? ensureVisit(intId(b.appointment_id), ctx.user, pid).id : null;
   const now = nowIso();
   const id = Number(run(`INSERT INTO payments (patient_id, visit_id, paid_on, amount_cents, method_id, method_name, description, reference, received_by, created_at, updated_at)
                          VALUES (?,?,?,?,?,?,?,?,?,?,?)`, pid, visitId, y.paid_on, y.amount_cents, y.method_id, y.method_name, y.description, y.reference,
@@ -1300,6 +1322,7 @@ route('POST', '/api/charges', 'payments.read', async (ctx) => {
   assertCanSetCost(ctx.user, pid);
   const c = cleanCharge(b);
   const charged_on = b.charged_on && isDate(b.charged_on) ? b.charged_on : localDate();
+  if (b.appointment_id) assertChairWindow(ctx.user, intId(b.appointment_id), isInsured(pid));
   const visitId = b.appointment_id ? ensureVisit(intId(b.appointment_id), ctx.user, pid).id : null;
   // insurance patients: by default the amount is claimed from the insurance company
   const pat = get(`SELECT payer_type, insurance_provider FROM patients WHERE id = ?`, pid);
@@ -1321,6 +1344,7 @@ route('PUT', '/api/charges/:id', 'payments.read', async (ctx) => {
   if (!old) throw new HttpError(404, 'Cost not found.');
   assertCanSetCost(ctx.user, old.patient_id);
   if (old.claim_status === 'cleared' && ctx.user.role !== 'admin') throw new HttpError(400, 'This claim has been paid by the insurer and can no longer be changed.');
+  if (chargeAppt(old)) assertChairWindow(ctx.user, chargeAppt(old), isInsured(old.patient_id));
   const c = cleanCharge(await ctx.body());
   run(`UPDATE charges SET amount_cents = ?, description = ?, claim_ref = COALESCE(?, claim_ref), updated_at = ? WHERE id = ?`, c.amount_cents, c.description, c.claim_ref, nowIso(), id);
   audit(ctx.user, 'charge.update', 'patient', old.patient_id, `Cost #${id} (${patientName(old.patient_id)}): ${fmtCents(old.amount_cents)} → ${fmtCents(c.amount_cents)}, ${c.description}`);
@@ -1333,6 +1357,7 @@ route('DELETE', '/api/charges/:id', 'payments.read', (ctx) => {
   const old = get(`SELECT * FROM charges WHERE id = ?`, id);
   if (!old) throw new HttpError(404, 'Cost not found.');
   assertCanSetCost(ctx.user, old.patient_id);
+  if (chargeAppt(old)) assertChairWindow(ctx.user, chargeAppt(old), isInsured(old.patient_id));
   run(`DELETE FROM charges WHERE id = ?`, id);
   audit(ctx.user, 'charge.delete', 'patient', old.patient_id, `Deleted cost ${fmtCents(old.amount_cents)} for ${old.description} (${patientName(old.patient_id)})`);
   broadcast(ctx.user, { type: 'charge', action: 'deleted', id, patient_id: old.patient_id, summary: `removed a treatment cost for ${patientName(old.patient_id)}` });
@@ -1484,6 +1509,12 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   if (!APPT_STATUSES.includes(status)) throw new HttpError(400, 'Invalid status.');
   assertOwnAppt(ctx.user, a);
   checkStep(ctx.user, a.status, status);
+  // cash / other patients: the dentist must enter the treatment cost before sending the patient to the front desk
+  if (status === 'payment' && a.status !== 'payment') {
+    const pt = get(`SELECT payer_type FROM patients WHERE id = ?`, a.patient_id);
+    const costed = get(`SELECT 1 AS x FROM charges c JOIN visits v ON v.id = c.visit_id WHERE v.appointment_id = ? LIMIT 1`, id);
+    if (!String(pt.payer_type || '').startsWith('insurance') && !costed) throw new HttpError(409, 'Enter the treatment cost first. A cash patient can only go to the front desk once the dentist has entered what they need to pay.');
+  }
   // a dentist who calls in a patient meant for "any dentist" takes them on
   const takeOn = status === 'in_chair' && a.status !== 'in_chair' && !a.dentist_id && ctx.user.role === 'dentist' && b.dentist_id === undefined;
   const start_at = b.start_at !== undefined ? required(b.start_at, 'Date and time', 16) : a.start_at;
