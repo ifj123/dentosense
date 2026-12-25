@@ -92,6 +92,11 @@ async function main() {
     assert.equal((await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Pay', last_name: 'Bad', payer_type: 'gold' })).status, 400, 'unknown payment type');
     r = await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Ins', last_name: 'Uranced', payer_type: 'insurance_consultation', insurance_provider: 'AAR' });
     assert.equal(r.data.payer_type, 'insurance_consultation');
+    assert.equal((await sec('PUT', `/api/patients/${r.data.id}`, { first_name: 'Ins', last_name: 'Uranced' })).status, 400, 'payment type cannot be removed when editing');
+    assert.equal((await sec('PUT', `/api/patients/${r.data.id}`, { first_name: 'Ins', last_name: 'Uranced', payer_type: 'cash' })).data.payer_type, 'cash', 'payment type can be changed');
+    assert.equal((await dent('PUT', `/api/patients/${r.data.id}/payer`, { payer_type: 'insurance_treatment', insurance_provider: 'SHA' })).data.insurance_provider, 'SHA', 'quick change from the visit');
+    assert.equal((await dent('POST', '/api/charges', { patient_id: r.data.id, amount: '10', description: 'x' })).status, 403, 'now insurance: the secretary enters the cost');
+    assert.equal((await sec('PUT', `/api/patients/${r.data.id}/payer`, { payer_type: '' })).status, 400, 'payment type cannot be cleared');
     assert.equal((await admin('DELETE', `/api/patients/${r.data.id}`)).status, 200);
     r = await sec('POST', '/api/patients', { payer_type: 'cash', first_name: '', last_name: 'X' });
     assert.equal(r.status, 400, 'first name required');
@@ -248,6 +253,10 @@ async function main() {
     assert.equal((await sec('POST', '/api/payments', { patient_id: wpid, appointment_id: wappt, amount: '2000', method_id: cash2, paid_on: '2026-12-14' })).status, 409, 'no payment while in the chair');
     r = await dent('PUT', `/api/appointments/${wappt}/visit`, { diagnosis: 'Fractured 11', treatment: 'Composite build-up', teeth: '11' });
     assert.equal(r.status, 200); assert.equal(r.data.appointment_id, wappt);
+    r = await sec('GET', `/api/appointments/${wappt}/visit`);
+    assert.equal(r.data.visit, null, 'secretary still cannot read the clinical notes');
+    assert.deepEqual([r.data.treatment_info.treatment, r.data.treatment_info.teeth, r.data.treatment_info.diagnosis], ['Composite build-up', '11', 'Fractured 11'], 'but sees the treatment for the bill / claim');
+    assert.equal(r.data.treatment_info.notes, undefined, 'and nothing else from the notes');
     r = await dent('POST', `/api/patients/${wpid}/images`, png, { 'Content-Type': 'image/png', 'X-Appointment-Id': String(wappt) });
     assert.ok(r.data.visit_id, 'photo linked to the visit');
     assert.equal((await dent('PUT', `/api/appointments/${wappt}`, { status: 'payment' })).status, 409, 'cash patient: no return without a cost');
@@ -343,6 +352,9 @@ async function main() {
     assert.equal(r.data.account.insurance_pending_cents, 600000);
     assert.equal((await dent('GET', '/api/claims')).status, 403, 'claims page is admin only');
     assert.equal((await sec('GET', '/api/claims')).status, 403, 'claims page is admin only');
+    r = await sec('GET', '/api/insurance-due');
+    assert.equal(r.status, 200, 'Payments page lists insurance to be claimed'); assert.ok(r.data.claims.some((c) => c.id === claimA)); assert.ok(r.data.total_cents >= 600000);
+    assert.equal((await anon('GET', '/api/insurance-due')).status, 401);
     r = await admin('GET', '/api/claims');
     assert.ok(r.data.claims.some((c) => c.id === claimA)); assert.ok(r.data.by_insurer.some((x) => x.name === 'SHA'));
     assert.equal((await sec('POST', '/api/charges', { patient_id: wpid, amount: '1', description: 'x', billed_to: 'insurance' })).status, 403, 'cash patient: not the secretary');

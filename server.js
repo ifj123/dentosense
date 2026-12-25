@@ -720,12 +720,27 @@ route('PUT', '/api/patients/:id', 'patients.write', async (ctx) => {
   const id = intId(ctx.params.id);
   const before = getPatient(id);
   const p = cleanPatient(await ctx.body());
+  if (!p.payer_type) throw new HttpError(400, 'Choose how the patient will pay: insurance (treatment or consultation) or cash / other.');   // every patient is either insurance or cash / other
   const cols = Object.keys(p);
   run(`UPDATE patients SET ${cols.map((c) => `${c} = ?`).join(', ')}, updated_by = ?, updated_at = ? WHERE id = ?`,
     ...cols.map((c) => p[c]), ctx.user.id, nowIso(), id);
   const changed = cols.filter((c) => (before[c] ?? null) !== p[c]);
   audit(ctx.user, 'patient.update', 'patient', id, `${p.first_name} ${p.last_name}: ${changed.join(', ') || 'no changes'}`);
   broadcast(ctx.user, { type: 'patient', action: 'updated', id, patient_id: id, summary: `updated ${p.first_name} ${p.last_name}'s details` });
+  return getPatient(id);
+});
+
+// Set or change only how the patient pays (e.g. from the visit screen); this decides who enters the cost
+route('PUT', '/api/patients/:id/payer', 'patients.write', async (ctx) => {
+  const id = intId(ctx.params.id);
+  const before = getPatient(id);
+  const b = await ctx.body();
+  if (!PAYER_TYPES.includes(b.payer_type)) throw new HttpError(400, 'Choose how the patient will pay: insurance (treatment or consultation) or cash / other.');
+  const provider = b.insurance_provider !== undefined ? str(b.insurance_provider, 100) : before.insurance_provider;
+  run(`UPDATE patients SET payer_type = ?, insurance_provider = ?, updated_by = ?, updated_at = ? WHERE id = ?`, b.payer_type, provider, ctx.user.id, nowIso(), id);
+  const name = `${before.first_name} ${before.last_name}`;
+  audit(ctx.user, 'patient.update', 'patient', id, `${name}: pays by ${before.payer_type || 'not set'} → ${b.payer_type}`);
+  broadcast(ctx.user, { type: 'patient', action: 'updated', id, patient_id: id, summary: `set how ${name} pays` });
   return getPatient(id);
 });
 
@@ -858,6 +873,8 @@ route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
     charges: v && can(ctx.user, 'payments.read') ? all(`${CHARGE_SELECT} WHERE c.visit_id = ? ORDER BY c.id`, v.id) : [],
     account: can(ctx.user, 'payments.read') ? accountOf(appointment.patient_id) : null,
     images: v && can(ctx.user, 'images.read') ? all(`${IMAGE_SELECT} WHERE i.visit_id = ? ORDER BY i.id`, v.id) : [],
+    // what the front desk needs for the bill and the insurance claim, without the rest of the clinical notes
+    treatment_info: v && can(ctx.user, 'payments.read') ? { teeth: v.teeth, diagnosis: v.diagnosis, treatment: v.treatment, dentist_name: v.dentist_name, updated_at: v.updated_at } : null,
   };
 });
 
@@ -1310,6 +1327,7 @@ function assertCanSetCost(user, pid) {
   if (user.role === 'admin') return;
   const p = get(`SELECT payer_type FROM patients WHERE id = ?`, pid);
   if (!p) throw new HttpError(404, 'Patient not found.');
+  if (!p.payer_type) throw new HttpError(400, 'First set how this patient pays (insurance or cash / other): that decides who enters the cost.');
   const insured = String(p.payer_type || '').startsWith('insurance');
   if (insured && !can(user, 'charges.insurance')) throw new HttpError(403, 'This patient pays by insurance, so the secretary enters the cost.');
   if (!insured && !can(user, 'charges.write')) throw new HttpError(403, 'This patient pays cash / other, so the dentist enters the cost.');
@@ -1383,6 +1401,17 @@ route('GET', '/api/claims', 'claims.manage', (ctx) => {
   const counts = Object.fromEntries(all(`SELECT claim_status AS s, COUNT(*) AS n, SUM(amount_cents) AS c FROM charges WHERE claim_status IS NOT NULL GROUP BY claim_status`)
     .map((x) => [x.s, { n: x.n, cents: x.c }]));
   return { status, claims: rows, total_cents: rows.reduce((t, r) => t + r.amount_cents, 0), counts,
+    by_insurer: Object.entries(byInsurer).map(([name, cents]) => ({ name, cents })).sort((a, b) => b.cents - a.cents) };
+});
+// Money insurers still owe (claims waiting to be cleared), for the Payments page: a read-only list.
+// Clearing / rejecting stays on the admin's Insurance claims page.
+route('GET', '/api/insurance-due', 'payments.read', () => {
+  const rows = all(`${CHARGE_SELECT} WHERE c.billed_to = 'insurance' AND c.claim_status = 'pending' ORDER BY c.charged_on, c.id LIMIT 2000`)
+    .map((r) => ({ id: r.id, patient_id: r.patient_id, first_name: r.first_name, last_name: r.last_name, file_no: r.file_no, insurer: r.insurer,
+      description: r.description, amount_cents: r.amount_cents, charged_on: r.charged_on, claim_ref: r.claim_ref }));
+  const byInsurer = {};
+  for (const r of rows) byInsurer[r.insurer || 'Insurance'] = (byInsurer[r.insurer || 'Insurance'] || 0) + r.amount_cents;
+  return { claims: rows, total_cents: rows.reduce((t, r) => t + r.amount_cents, 0),
     by_insurer: Object.entries(byInsurer).map(([name, cents]) => ({ name, cents })).sort((a, b) => b.cents - a.cents) };
 });
 function claimFor(id) {
@@ -1513,6 +1542,7 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   if (status === 'payment' && a.status !== 'payment') {
     const pt = get(`SELECT payer_type FROM patients WHERE id = ?`, a.patient_id);
     const costed = get(`SELECT 1 AS x FROM charges c JOIN visits v ON v.id = c.visit_id WHERE v.appointment_id = ? LIMIT 1`, id);
+    if (!pt.payer_type) throw new HttpError(409, 'First set how this patient pays (insurance or cash / other).');
     if (!String(pt.payer_type || '').startsWith('insurance') && !costed) throw new HttpError(409, 'Enter the treatment cost first. A cash patient can only go to the front desk once the dentist has entered what they need to pay.');
   }
   // a dentist who calls in a patient meant for "any dentist" takes them on
