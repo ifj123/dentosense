@@ -551,10 +551,10 @@
             <button type="button" class="link-btn" id="dob-clear">Clear date</button></div>
           ${fld('alt_phone', 'Other phone', p.alt_phone, { type: 'tel', placeholder: 'optional' })}
         </div>
-        <div class="form-grid" style="margin-top:12px">
+        ${id ? `<div class="form-grid" style="margin-top:12px">   <!-- new patients: the dentist records these in the visit notes -->
           ${fld('allergies', '⚠ Allergies', p.allergies, { textarea: true, cls: 'field-alert', placeholder: 'e.g. Penicillin, latex. Leave empty if none.' })}
           ${fld('medical_history', '⚠ Medical conditions', p.medical_history, { textarea: true, cls: 'field-alert', placeholder: 'Diabetes, heart problems, pregnancy, bleeding disorders… Leave empty if none.' })}
-        </div>
+        </div>` : ''}
         <div class="payer-box"><div class="lbl req">How will the patient pay?</div>
           <div class="pay-options">${Object.entries(PAYER_LABEL).map(([k, l]) => `<label class="chip-radio"><input type="radio" name="payer_type" value="${k}" ${p.payer_type === k ? 'checked' : ''} required><span>${k.startsWith('insurance') ? '🛡' : '💵'} ${l}</span></label>`).join('')}</div>
           <div class="form-grid ${(p.payer_type || '').startsWith('insurance') ? '' : 'hidden'}" id="ins-fields" style="margin-top:10px">
@@ -1207,6 +1207,9 @@
         <div class="form-grid">
           <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, dflt)}</select></label>
           ${fld('teeth', 'Teeth (FDI numbers)', v.teeth, { placeholder: 'e.g. 36, 37' })}
+          ${fld('allergies', '⚠ Allergies', d.patient.allergies, { textarea: true, cls: 'field-alert', placeholder: 'e.g. Penicillin, latex. Leave empty if none.' })}
+          ${fld('medical_history', '⚠ Medical conditions', d.patient.medical_history, { textarea: true, cls: 'field-alert', placeholder: 'Diabetes, heart problems, pregnancy, bleeding disorders… Leave empty if none.' })}
+          <p class="small muted full" style="margin:-4px 0 0">Allergies and medical conditions are saved to the patient's file, so the red warnings everywhere update too.</p>
           ${fld('complaint', 'Chief complaint', v.complaint ?? d.appointment.reason, { textarea: true, full: true })}
           ${fld('diagnosis', 'Diagnosis / findings', v.diagnosis, { textarea: true })}
           ${fld('treatment', 'Treatment done', v.treatment, { textarea: true })}
@@ -1224,8 +1227,10 @@
       if (!form || !notesDirty) return true;
       const err = $('.form-error', form); err.textContent = '';
       try {
-        d.visit = await api('PUT', `/api/appointments/${apptId}/visit`, formData(form));
+        const fd = formData(form);
+        d.visit = await api('PUT', `/api/appointments/${apptId}/visit`, fd);
         d.visit_exists = true; notesDirty = false; state.dirty = false;
+        d.patient.allergies = fd.allergies || null; d.patient.medical_history = fd.medical_history || null; renderHead();   // red warning at the top follows
         const s = $('#v-saved', main); s.textContent = '✓ Saved to patient record'; s.style.color = '';
         return true;
       } catch (x) { err.textContent = x.message; return false; }

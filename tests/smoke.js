@@ -257,6 +257,10 @@ async function main() {
     assert.equal(r.data.visit, null, 'secretary still cannot read the clinical notes');
     assert.deepEqual([r.data.treatment_info.treatment, r.data.treatment_info.teeth, r.data.treatment_info.diagnosis], ['Composite build-up', '11', 'Fractured 11'], 'but sees the treatment for the bill / claim');
     assert.equal(r.data.treatment_info.notes, undefined, 'and nothing else from the notes');
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { allergies: 'Latex', medical_history: 'Asthma' })).status, 200, 'allergies written in the visit notes');
+    r = await sec('GET', `/api/patients/${wpid}`);
+    assert.deepEqual([r.data.allergies, r.data.medical_history], ['Latex', 'Asthma'], 'stored on the patient so every warning shows them');
+    assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].diagnosis, 'Fractured 11', 'other notes untouched');
     r = await dent('POST', `/api/patients/${wpid}/images`, png, { 'Content-Type': 'image/png', 'X-Appointment-Id': String(wappt) });
     assert.ok(r.data.visit_id, 'photo linked to the visit');
     assert.equal((await dent('PUT', `/api/appointments/${wappt}`, { status: 'payment' })).status, 409, 'cash patient: no return without a cost');

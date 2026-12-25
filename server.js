@@ -890,6 +890,17 @@ route('PUT', '/api/appointments/:id/visit', 'visits.write', async (ctx) => {
   const v = cleanVisit(merged);
   run(`UPDATE visits SET visit_date = ?, complaint = ?, diagnosis = ?, treatment = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
     v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
+  // allergies and medical conditions are written in the visit notes but kept on the patient, so every red warning stays current
+  if (b.allergies !== undefined || b.medical_history !== undefined) {
+    const pt = get(`SELECT allergies, medical_history FROM patients WHERE id = ?`, v0.patient_id);
+    const al = b.allergies !== undefined ? str(b.allergies, PATIENT_FIELDS.allergies) : pt.allergies;
+    const mh = b.medical_history !== undefined ? str(b.medical_history, PATIENT_FIELDS.medical_history) : pt.medical_history;
+    if ((al ?? null) !== (pt.allergies ?? null) || (mh ?? null) !== (pt.medical_history ?? null)) {
+      run(`UPDATE patients SET allergies = ?, medical_history = ?, updated_by = ?, updated_at = ? WHERE id = ?`, al, mh, ctx.user.id, nowIso(), v0.patient_id);
+      audit(ctx.user, 'patient.update', 'patient', v0.patient_id, `${patientName(v0.patient_id)}: allergies / medical conditions updated during a visit`);
+      broadcast(ctx.user, { type: 'patient', action: 'updated', id: v0.patient_id, patient_id: v0.patient_id, summary: `updated ${patientName(v0.patient_id)}'s allergies / medical conditions` });
+    }
+  }
   audit(ctx.user, 'visit.update', 'patient', v0.patient_id, `Visit notes ${v.visit_date} for ${patientName(v0.patient_id)}`);
   broadcast(ctx.user, { type: 'visit', action: 'updated', id: v0.id, patient_id: v0.patient_id, summary: `saved visit notes for ${patientName(v0.patient_id)}` });
   return get(`${VISIT_SELECT} WHERE v.id = ?`, v0.id);
