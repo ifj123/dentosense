@@ -191,7 +191,7 @@
   // How the patient pays, as a small tag: insurance (treatment / consultation only) or cash / other
   const PAYER_LABEL = { insurance_treatment: 'Insurance: treatment', insurance_consultation: 'Insurance: consultation only', cash: 'Cash / other' };
   const payerTag = (p) => p.payer_type && PAYER_LABEL[p.payer_type]
-    ? `<span class="payer payer-${p.payer_type.startsWith('insurance') ? 'ins' : 'cash'}">${p.payer_type.startsWith('insurance') ? '🛡' : '💵'} ${PAYER_LABEL[p.payer_type]}${p.payer_type.startsWith('insurance') && p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''}</span>`
+    ? `<span class="payer payer-${p.payer_type.startsWith('insurance') ? 'ins' : 'cash'}">${p.payer_type.startsWith('insurance') ? '🛡' : '💵'} ${PAYER_LABEL[p.payer_type]}${p.payer_type.startsWith('insurance') && p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''}${p.payer_type.startsWith('insurance') && p.insurance_limit_cents ? ` · limit ${fmtMoney(p.insurance_limit_cents)}` : ''}</span>`
     : '<span class="payer payer-unset" title="Edit the patient to choose insurance or cash / other">⚠ Payment type not set</span>';
   // Who enters the treatment cost: the secretary for insurance patients, the dentist for cash / other (admin: both)
   const insured = (p) => String((p && p.payer_type) || '').startsWith('insurance');
@@ -588,7 +588,8 @@
           <div class="pay-options">${Object.entries(PAYER_LABEL).map(([k, l]) => `<label class="chip-radio"><input type="radio" name="payer_type" value="${k}" ${p.payer_type === k ? 'checked' : ''} required><span>${k.startsWith('insurance') ? '🛡' : '💵'} ${l}</span></label>`).join('')}</div>
           <div class="form-grid ${(p.payer_type || '').startsWith('insurance') ? '' : 'hidden'}" id="ins-fields" style="margin-top:10px">
             ${fld('insurance_provider', 'Insurance provider', p.insurance_provider, { placeholder: 'e.g. NHIF / SHA, AAR, Jubilee' })}
-            ${fld('insurance_number', 'Insurance / member no.', p.insurance_number)}</div></div>
+            ${fld('insurance_number', 'Insurance / member no.', p.insurance_number)}
+            ${fld('insurance_limit', 'Insurance limit (amount covered)', p.insurance_limit_cents ? (p.insurance_limit_cents / 100).toFixed(2) : '', { placeholder: 'e.g. 50000 (optional)', inputmode: 'decimal' })}</div></div>
         <details class="more" ${hasMore ? 'open' : ''}><summary>More details (contact, emergency, medications…)</summary>
           <div class="form-grid cols-3">
             ${fld('email', 'Email', p.email, { type: 'email' })}
@@ -716,7 +717,7 @@
           row('Other phone', p.alt_phone), row('Email', p.email), row('Address', p.address),
           row('Emergency contact', [p.emergency_name, p.emergency_phone].filter(Boolean).join(' · ')), row('ID / passport', p.national_id),
           row('Occupation', p.occupation), row('Medications', p.medications),
-          row('Pays by', PAYER_LABEL[p.payer_type] || '⚠ Not set: edit the patient to choose'), row('Insurance', [p.insurance_provider, p.insurance_number].filter(Boolean).join(' · ')), row('Referred by', p.referred_by),
+          row('Pays by', PAYER_LABEL[p.payer_type] || '⚠ Not set: edit the patient to choose'), row('Insurance', [p.insurance_provider, p.insurance_number].filter(Boolean).join(' · ')), row('Insurance limit', p.insurance_limit_cents ? fmtMoney(p.insurance_limit_cents) : ''), row('Referred by', p.referred_by),
           row('Front-desk notes', p.notes)].join('');
         info.innerHTML = `<div class="card"><div class="card-head"><h2>Patient details</h2>
             ${can('patients.write') ? `<a class="btn sm" href="#/patients/${id}/edit">Edit details</a>` : ''}</div>
@@ -1199,7 +1200,8 @@
   async function viewVisit(main, m, view) {
     const apptId = Number(m[1]);
     const NEXT = { scheduled: ['waiting', '✓ Patient has arrived', 'appointments.write'], waiting: ['in_chair', '→ Call to the chair', 'visits.write'],
-      in_chair: ['payment', '↩ Return to secretary for payment', 'visits.write'], payment: ['done', '✓ End visit', 'payments.write'] };
+      in_chair: ['payment', '↩ Return to secretary for payment', 'visits.write'], payment: ['done', '✓ End visit', 'payments.write'],
+      no_show: ['waiting', '✓ Arrived late: check in', 'appointments.write'] };
     const WAIT = { waiting: 'Waiting for the dentist to call them in', in_chair: 'With the dentist', payment: 'Sent to the front desk for payment' };
     main.innerHTML = `<div id="v-head"></div><div class="visit-grid"><div id="v-left"></div><div id="v-right"></div></div>`;
     let d = null; let notesDirty = false; let staff = []; let payOpen = false; let costOpen = false; let notesLocked = null;
@@ -1242,8 +1244,11 @@
       const v = d.visit || {};
       const ro = !can('visits.write') || !inChair();
       const dflt = v.dentist_id ?? d.appointment.dentist_id ?? (state.user.role === 'dentist' ? state.user.id : '');
+      const p = d.patient;
+      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''} · ${p.insurance_limit_cents ? `insurance limit <b>${fmtMoney(p.insurance_limit_cents)}</b>` : '<span class="muted">insurance limit not recorded</span>'}</div>` : '';
       el.innerHTML = `<form class="card" id="v-notes"><div class="card-head"><h2>Doctor's notes</h2>
           <span class="saved-note" id="v-saved">${v.updated_at && v.updated_at !== v.created_at ? `Saved ${fmtDateTime(v.updated_at)}` : ''}</span></div>
+        ${limitLine}
         <fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
         <div class="form-grid">
           <label class="field full"><span>Dentist</span><select name="dentist_id" style="max-width:340px">${dentistOptions(staff, dflt)}</select></label>
@@ -1255,10 +1260,10 @@
           ${fld('billing', '🧾 Billing: what to charge', v.billing, { textarea: true, cls: 'field-desk', placeholder: 'What the front desk should charge, e.g. Consultation; Extraction 46; X-ray (1)' })}
           ${fld('medicine', '💊 Medicine', v.medicine, { textarea: true, cls: 'field-desk', placeholder: 'Medicine given or prescribed, e.g. Amoxicillin 500mg 3x daily, 5 days' })}
           ${fld('diagnosis', 'Diagnosis / findings', v.diagnosis, { textarea: true })}
-          ${fld('treatment', 'Treatment done', v.treatment, { textarea: true })}
+          ${fld('treatment', '🦷 Treatment done', v.treatment, { textarea: true, cls: 'field-desk' })}
           ${fld('notes', 'Notes / next steps', v.notes, { textarea: true, full: true, placeholder: 'Advice given, next appointment…' })}
         </div></fieldset>
-        ${can('visits.write') && started() ? '<p class="small muted" style="margin:10px 0 0">🧾 <b>Billing</b> and <b>Medicine</b> (blue boxes) are what the front desk sees when the patient is returned to them.</p>' : ''}
+        ${can('visits.write') && started() ? '<p class="small muted" style="margin:10px 0 0">🦷 <b>Treatment done</b>, 🧾 <b>Billing</b> and 💊 <b>Medicine</b> (blue boxes) are what the front desk sees when the patient is returned to them.</p>' : ''}
         ${!started() ? lockNote('Notes') : can('visits.write') && !inChair() ? closedNote('Notes') : ro ? '<p class="small muted">Read only: only dentists can write notes.</p>' : `<div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:12px">
           <span class="form-error"></span><button class="btn primary">Save notes</button></div>`}</form>`;
       const form = $('#v-notes', el);
@@ -1282,7 +1287,7 @@
     // The dentist's treatment, as the front desk sees it (for the bill / the insurance claim form)
     function treatBox() {
       const t = d.treatment_info || {};
-      const rows = [['🧾 What to charge', t.billing], ['💊 Medicine', t.medicine]].filter(([, x]) => x);
+      const rows = [['🦷 Treatment done', t.treatment], ['🧾 What to charge', t.billing], ['💊 Medicine', t.medicine]].filter(([, x]) => x);
       if (!rows.length) return started() ? `<div class="treat-box empty-t">🧾 <b>Billing</b>: the dentist hasn't written what to charge yet. It appears here as soon as they save it in their notes.</div>` : '';
       return `<div class="treat-box"><div class="treat-h">From ${esc(t.dentist_name || 'the dentist')}${insured(d.patient) ? ' <span class="small muted">· for the insurance claim</span>' : ''}</div>
         <dl class="details">${rows.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl></div>`;
@@ -1302,7 +1307,7 @@
           html += `<div class="card"><div class="card-head"><h2>Bill &amp; payment</h2><span class="badge waiting">Payment type needed</span></div>
             <p style="margin:4px 0 10px">How does this patient pay? This decides who enters the cost: <b>insurance</b> → the secretary enters the insurance amount, <b>cash / other</b> → the dentist enters the cost.</p>
             ${can('patients.write') ? `<form id="v-payer"><div class="pay-options">${Object.entries(PAYER_LABEL).map(([k, l]) => `<label class="chip-radio"><input type="radio" name="payer_type" value="${k}" required><span>${k.startsWith('insurance') ? '🛡' : '💵'} ${l}</span></label>`).join('')}</div>
-              <div class="form-grid hidden" id="v-payer-ins" style="margin-top:8px">${fld('insurance_provider', 'Insurance provider', d.patient.insurance_provider, { placeholder: 'e.g. NHIF / SHA, AAR, Jubilee' })}</div>
+              <div class="form-grid hidden" id="v-payer-ins" style="margin-top:8px">${fld('insurance_provider', 'Insurance provider', d.patient.insurance_provider, { placeholder: 'e.g. NHIF / SHA, AAR, Jubilee' })}${fld('insurance_limit', 'Insurance limit (amount covered)', '', { placeholder: 'optional' })}</div>
               <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:10px"><span class="form-error"></span><button class="btn primary">Save payment type</button></div></form>`
             : '<p class="small muted">Ask the front desk to set it.</p>'}</div>`;
         } else

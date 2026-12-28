@@ -518,3 +518,5 @@ button.ins-filter.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--
 .badge.requested { background: #fef3c7; color: #92400e; }
 .approvals { border: 2px solid #f59e0b; }
 .appr-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--line); }
+/* insurance limit, shown to the dentist at the top of the notes */
+.ins-limit { margin: 0 0 12px; padding: 8px 12px; border-radius: 10px; background: #eef4ff; border: 1px solid #cfe0fb; color: #1e3a8a; font-size: .9rem; }

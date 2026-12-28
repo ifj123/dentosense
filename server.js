@@ -196,6 +196,8 @@ addColumn('visits', 'appointment_id', 'INTEGER REFERENCES appointments(id) ON DE
 addColumn('visits', 'investigations', 'TEXT');
 // Red list: a patient who missed an appointment. While red-listed, bookings made by the front desk wait for a dentist's approval.
 addColumn('patients', 'redlisted_at', 'TEXT');
+// how much the insurer covers for this patient (shown to the dentist during the visit)
+addColumn('patients', 'insurance_limit_cents', 'INTEGER');
 addColumn('patients', 'redlist_note', 'TEXT');
 addColumn('visits', 'billing', 'TEXT');
 addColumn('visits', 'medicine', 'TEXT');
@@ -654,6 +656,7 @@ function cleanPatient(b) {
   if (!p.last_name) throw new HttpError(400, 'Last name is required.');
   if (p.dob && !isDate(p.dob)) throw new HttpError(400, 'Date of birth is not a valid date.');
   if (p.payer_type && !PAYER_TYPES.includes(p.payer_type)) throw new HttpError(400, 'Choose how the patient will pay.');
+  p.insurance_limit_cents = String(b.insurance_limit ?? '').trim() ? parseAmount(b.insurance_limit) : null;   // optional
   return p;
 }
 function getPatient(id) {
@@ -744,7 +747,8 @@ route('PUT', '/api/patients/:id/payer', 'patients.write', async (ctx) => {
   const b = await ctx.body();
   if (!PAYER_TYPES.includes(b.payer_type)) throw new HttpError(400, 'Choose how the patient will pay: insurance (treatment or consultation) or cash / other.');
   const provider = b.insurance_provider !== undefined ? str(b.insurance_provider, 100) : before.insurance_provider;
-  run(`UPDATE patients SET payer_type = ?, insurance_provider = ?, updated_by = ?, updated_at = ? WHERE id = ?`, b.payer_type, provider, ctx.user.id, nowIso(), id);
+  const limit = b.insurance_limit !== undefined ? (String(b.insurance_limit).trim() ? parseAmount(b.insurance_limit) : null) : before.insurance_limit_cents;
+  run(`UPDATE patients SET payer_type = ?, insurance_provider = ?, insurance_limit_cents = ?, updated_by = ?, updated_at = ? WHERE id = ?`, b.payer_type, provider, limit, ctx.user.id, nowIso(), id);
   const name = `${before.first_name} ${before.last_name}`;
   audit(ctx.user, 'patient.update', 'patient', id, `${name}: pays by ${before.payer_type || 'not set'} → ${b.payer_type}`);
   broadcast(ctx.user, { type: 'patient', action: 'updated', id, patient_id: id, summary: `set how ${name} pays` });
@@ -866,6 +870,7 @@ route('GET', '/api/patients/:id/timeline', 'patients.read', (ctx) => {
 
 // Everything the visit screen needs for one queue entry, filtered by what the user may see
 route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
+  autoMarkMissed();
   const id = intId(ctx.params.id);
   const appointment = get(`${APPT_SELECT} WHERE a.id = ?`, id);
   if (!appointment) throw new HttpError(404, 'This visit no longer exists.');
@@ -881,7 +886,7 @@ route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
     account: can(ctx.user, 'payments.read') ? accountOf(appointment.patient_id) : null,
     images: v && can(ctx.user, 'images.read') ? all(`${IMAGE_SELECT} WHERE i.visit_id = ? ORDER BY i.id`, v.id) : [],
     // what the front desk needs for the bill and the insurance claim, without the rest of the clinical notes
-    treatment_info: v && can(ctx.user, 'payments.read') ? { billing: v.billing, medicine: v.medicine, dentist_name: v.dentist_name, updated_at: v.updated_at } : null,
+    treatment_info: v && can(ctx.user, 'payments.read') ? { treatment: v.treatment, billing: v.billing, medicine: v.medicine, dentist_name: v.dentist_name, updated_at: v.updated_at } : null,
   };
 });
 
@@ -1482,10 +1487,11 @@ function checkStep(user, from, to) {
   if (!can(user, r.perm)) throw new HttpError(403, r.msg);
   if (r.from && !r.from.includes(from) && user.role !== 'admin') throw new HttpError(400, r.fromMsg || r.msg);
 }
-const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.redlisted_at, p.redlist_note, d.full_name AS dentist_name
+const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.insurance_limit_cents, p.redlisted_at, p.redlist_note, d.full_name AS dentist_name
                      FROM appointments a JOIN patients p ON p.id = a.patient_id LEFT JOIN users d ON d.id = a.dentist_id`;
 
 route('GET', '/api/appointments', 'appointments.read', (ctx) => {
+  autoMarkMissed();
   if (ctx.query.patient_id) {
     return all(`${APPT_SELECT} WHERE a.patient_id = ? ORDER BY a.start_at DESC`, intId(ctx.query.patient_id));
   }
@@ -1519,10 +1525,10 @@ const clashText = (c) => `${c.dentist_name} already has ${c.first_name} ${c.last
 function checkInWarnings(pid, dentistId, start_at, duration, override) {
   if (override) return;
   const clashes = dentistClashes(dentistId, start_at, duration);
-  const booked = pid ? get(`${APPT_SELECT} WHERE a.patient_id = ? AND a.status = 'scheduled' AND a.start_at BETWEEN ? AND ? ORDER BY a.start_at`,
+  const booked = pid ? get(`${APPT_SELECT} WHERE a.patient_id = ? AND a.status IN ('scheduled','no_show') AND a.start_at BETWEEN ? AND ? ORDER BY a.status = 'scheduled' DESC, a.start_at`,
     pid, `${start_at.slice(0, 10)}T00:00`, `${start_at.slice(0, 10)}T23:59`) : null;
   if (!clashes.length && !booked) return;
-  const msg = [booked && `${booked.first_name} ${booked.last_name} already has an appointment today at ${hhmm(booked.start_at)}${booked.dentist_name ? ` with ${booked.dentist_name}` : ''}.`,
+  const msg = [booked && `${booked.first_name} ${booked.last_name} ${booked.status === 'no_show' ? 'had' : 'already has'} an appointment today at ${hhmm(booked.start_at)}${booked.dentist_name ? ` with ${booked.dentist_name}` : ''}${booked.status === 'no_show' ? ' (marked missed: they arrived late)' : ''}.`,
     ...clashes.map(clashText)].filter(Boolean).join(' ');
   throw new HttpError(409, msg, { conflict: { booked: booked || null, clashes } });
 }
@@ -1600,6 +1606,26 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   broadcast(ctx.user, { type: 'appointment', action: 'updated', id, patient_id: a.patient_id, dentist_id: dentist, status, summary });
   return get(`${APPT_SELECT} WHERE a.id = ?`, id);
 });
+
+// A booked appointment whose time has passed without the patient arriving is marked "Missed" automatically
+// (and the patient red-listed, as when staff mark it). Runs every 20 seconds and whenever appointments are read.
+// Only bookings from after this feature was installed count: old, never-closed bookings from before an
+// upgrade are left alone so a whole history of stale bookings doesn't red-list patients at once.
+const AUTO_SYSTEM = { id: null, full_name: 'DentoSense' };
+function autoMarkMissed() {
+  let since = getSetting('auto_missed_since');
+  if (!since) { since = nowIso(); setSetting('auto_missed_since', since); }
+  const now = localDateTime();
+  const due = all(`SELECT * FROM appointments WHERE status = 'scheduled' AND start_at < ? AND (start_at >= ? OR created_at >= ?)`,
+    now, localDateTime(new Date(since)), since);
+  for (const a of due) {
+    run(`UPDATE appointments SET status = 'no_show', updated_at = ? WHERE id = ? AND status = 'scheduled'`, nowIso(), a.id);
+    run(`UPDATE patients SET redlisted_at = ?, redlist_note = ? WHERE id = ?`, nowIso(), `Missed the appointment of ${niceDateTime(a.start_at)}`, a.patient_id);
+    const summary = `missed the appointment (${a.start_at.slice(11, 16)}, time passed), now red-listed: ${patientName(a.patient_id)}`;
+    audit(null, 'appointment.update', 'patient', a.patient_id, `Automatically ${summary}`);
+    broadcast(AUTO_SYSTEM, { type: 'appointment', action: 'updated', id: a.id, patient_id: a.patient_id, dentist_id: a.dentist_id, status: 'no_show', summary });
+  }
+}
 
 // Bookings waiting for a dentist's approval (red-listed patients), any date; a dentist sees their own and those for any dentist
 route('GET', '/api/appointment-requests', 'appointments.read', (ctx) => {
@@ -1763,6 +1789,8 @@ server.listen(CONFIG.port, '0.0.0.0', () => {
   console.log(`\n  Data folder:   ${DATA_DIR}\n  Backups:       ${BACKUP_DIR}\n${line}\n`);
   dailyBackup();
   setInterval(dailyBackup, 3600 * 1000).unref();   // checks hourly, writes one copy per day
+  autoMarkMissed();
+  setInterval(() => { try { autoMarkMissed(); } catch (e) { console.error('Missed-appointment check failed:', e.message); } }, 20000).unref();
   if (CONFIG.openBrowser) openBrowser(`http://localhost:${CONFIG.port}`);
 });
 

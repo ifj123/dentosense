@@ -92,6 +92,13 @@ async function main() {
     assert.equal((await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Pay', last_name: 'Bad', payer_type: 'gold' })).status, 400, 'unknown payment type');
     r = await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Ins', last_name: 'Uranced', payer_type: 'insurance_consultation', insurance_provider: 'AAR' });
     assert.equal(r.data.payer_type, 'insurance_consultation');
+    r = await sec('POST', '/api/patients', { payer_type: 'insurance_treatment', first_name: 'Lim', last_name: 'It', insurance_provider: 'SHA', insurance_limit: '50,000' });
+    assert.equal(r.data.insurance_limit_cents, 5000000, 'insurance limit stored at registration');
+    assert.equal((await dent('GET', `/api/patients/${r.data.id}`)).data.insurance_limit_cents, 5000000, 'the dentist sees it');
+    assert.equal((await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Bad', last_name: 'Limit', insurance_limit: 'lots' })).status, 400, 'limit must be an amount');
+    assert.equal((await sec('PUT', `/api/patients/${r.data.id}`, { payer_type: 'insurance_treatment', first_name: 'Lim', last_name: 'It', insurance_limit: '' })).data.insurance_limit_cents, null, 'limit can be cleared');
+    assert.equal((await admin('DELETE', `/api/patients/${r.data.id}`)).status, 200);
+    r = await sec('GET', '/api/patients?q=Uranced'); r = { data: (await sec('GET', `/api/patients/${r.data[0].id}`)).data };
     assert.equal((await sec('PUT', `/api/patients/${r.data.id}`, { first_name: 'Ins', last_name: 'Uranced' })).status, 400, 'payment type cannot be removed when editing');
     assert.equal((await sec('PUT', `/api/patients/${r.data.id}`, { first_name: 'Ins', last_name: 'Uranced', payer_type: 'cash' })).data.payer_type, 'cash', 'payment type can be changed');
     assert.equal((await dent('PUT', `/api/patients/${r.data.id}/payer`, { payer_type: 'insurance_treatment', insurance_provider: 'SHA' })).data.insurance_provider, 'SHA', 'quick change from the visit');
@@ -256,10 +263,10 @@ async function main() {
     r = await sec('GET', `/api/appointments/${wappt}/visit`);
     assert.equal(r.data.visit, null, 'secretary still cannot read the clinical notes');
     assert.equal(r.data.treatment_info.billing, null, 'nothing to charge written yet');
-    assert.equal(r.data.treatment_info.treatment, undefined, 'the desk does not see the treatment notes');
-    assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { investigations: 'Periapical X-ray 11', billing: 'Consultation; Composite build-up 11', medicine: 'Ibuprofen 400mg' })).status, 200);
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { investigations: 'Periapical X-ray 11', billing: 'Consultation; Composite build-up 11', medicine: 'Ibuprofen 400mg', treatment: 'Composite 11' })).status, 200);
     r = await sec('GET', `/api/appointments/${wappt}/visit`);
     assert.deepEqual([r.data.treatment_info.billing, r.data.treatment_info.medicine], ['Consultation; Composite build-up 11', 'Ibuprofen 400mg'], 'the desk sees what to charge and the medicine');
+    assert.equal(r.data.treatment_info.treatment, 'Composite 11', 'the desk sees the treatment done');
     assert.equal(r.data.treatment_info.investigations, undefined);
     assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].investigations, 'Periapical X-ray 11', 'investigations stored on the visit');
     assert.equal(r.data.treatment_info.notes, undefined, 'and nothing else from the notes');
@@ -434,6 +441,20 @@ async function main() {
     assert.equal(walk.status, 'waiting', 'a red-listed patient who turns up can still be checked in');
     await dent('PUT', `/api/appointments/${walk.id}`, { status: 'in_chair' });
     assert.equal((await sec('GET', `/api/patients/${rp}`)).data.redlisted_at, null, 'attending takes them off the red list');
+    // A booked appointment whose time has passed is marked missed automatically (and red-lists the patient)
+    const lp = (await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Late', last_name: 'Comer' })).data.id;
+    const past = (await sec('POST', '/api/appointments', { patient_id: lp, start_at: '2020-01-06T09:00', dentist_id: joeId })).data;
+    const future = (await sec('POST', '/api/appointments', { patient_id: lp, start_at: '2099-04-01T09:00', dentist_id: joeId })).data;
+    r = await sec('GET', '/api/appointments?date=2020-01-06');
+    assert.equal(r.data.find((x) => x.id === past.id).status, 'no_show', 'time passed -> missed');
+    assert.equal((await sec('GET', '/api/appointments?date=2099-04-01')).data.find((x) => x.id === future.id).status, 'scheduled', 'future bookings untouched');
+    r = await sec('GET', `/api/patients/${lp}`); assert.ok(r.data.redlisted_at, 'auto-missed -> red-listed'); assert.match(r.data.redlist_note, /6 Jan 2020, 09:00/);
+    // they turn up late: check-in offers the missed booking, which can be marked arrived
+    r = await sec('POST', '/api/appointments', { patient_id: lp, start_at: '2020-01-06T09:20', status: 'waiting', dentist_id: joeId });
+    assert.equal(r.status, 409); assert.equal(r.data.conflict.booked.id, past.id, 'the missed booking is offered'); assert.match(r.data.error, /arrived late/);
+    assert.equal((await sec('PUT', `/api/appointments/${past.id}`, { status: 'waiting' })).data.status, 'waiting', 'missed -> arrived late');
+    assert.equal((await sec('GET', '/api/appointments?date=2020-01-06')).data.find((x) => x.id === past.id).status, 'waiting', 'an arrived patient is not re-marked missed');
+    assert.equal((await admin('DELETE', `/api/patients/${lp}`)).status, 200);
     assert.equal((await admin('DELETE', `/api/patients/${rp}`)).status, 200);
     // check-in now: dentist busy -> warning, override allowed
     r = await sec('POST', '/api/appointments', { patient_id: pA, start_at: 'now', status: 'waiting', dentist_id: annId });
