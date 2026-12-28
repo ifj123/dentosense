@@ -62,8 +62,40 @@
     }
     const data = (res.headers.get('content-type') || '').includes('json') ? await res.json() : null;
     if (res.status === 401 && state.user) { forceLogout('Your session ended. Please log in again.'); }
+    // an insurance patient's arrival: ask the front desk for this visit's insurance limit, then send again with it
+    if (res.status === 428 && data && data.needs_limit && body !== undefined) {
+      const v = await askVisitLimit(data.needs_limit);
+      if (v === null) throw new Error('Not checked in: the insurance limit for this visit is needed first.');
+      return api(method, url, { ...body, insurance_limit: v });
+    }
     if (!res.ok) { const e = new Error((data && data.error) || `Request failed (${res.status})`); e.status = res.status; e.data = data; throw e; }
     return data;
+  }
+  // Insurance limit for this visit (asked when an insurance patient arrives). Resolves with the amount typed, or null.
+  function askVisitLimit({ name, provider, last_cents, current_cents }) {
+    return new Promise((resolve) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'modal-backdrop choose';
+      const pre = current_cents || last_cents;
+      wrap.innerHTML = `<form class="modal" role="dialog"><header><h2>🛡 Insurance limit for this visit</h2></header>
+        <div class="modal-body"><p class="choose-msg" style="margin-top:0"><b>${esc(name || 'Patient')}</b>${provider ? ` · ${esc(provider)}` : ''}<br>
+          <span class="small muted">Enter how much the insurance covers for this visit. The dentist sees it during the visit.</span></p>
+          <label class="field"><span class="req">Insurance limit</span><input name="limit" required inputmode="decimal" placeholder="e.g. 50000"
+            value="${pre ? (pre / 100).toFixed(2) : ''}"></label>
+          ${last_cents && !current_cents ? `<p class="small muted" style="margin:6px 0 0">Filled in from the last limit recorded (${fmtMoney(last_cents)}). Change it if the limit is different now.</p>` : ''}
+          <p class="form-error" style="margin:6px 0 0"></p></div>
+        <footer class="choose-btns"><button type="button" class="btn ghost" data-x>Go back</button><button class="btn primary">Save &amp; continue</button></footer></form>`;
+      document.body.appendChild(wrap);
+      const form = wrap.querySelector('form'), inp = form.limit;
+      setTimeout(() => { inp.focus(); inp.select(); }, 30);
+      wrap.querySelector('[data-x]').onclick = () => { wrap.remove(); resolve(null); };
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const v = inp.value.trim();
+        if (!(Number(v.replace(/[, ]/g, '')) > 0)) { form.querySelector('.form-error').textContent = 'Enter an amount, e.g. 50000.'; return; }
+        wrap.remove(); resolve(v);
+      };
+    });
   }
 
   // Sends one file as the raw request body; its details go in X-… headers (values URI-encoded)
@@ -195,6 +227,8 @@
     : '<span class="payer payer-unset" title="Edit the patient to choose insurance or cash / other">⚠ Payment type not set</span>';
   // Who enters the treatment cost: the secretary for insurance patients, the dentist for cash / other (admin: both)
   const insured = (p) => String((p && p.payer_type) || '').startsWith('insurance');
+  const BILL_LABEL = { already_billed: 'Already billed', no_bill: 'No bill' };
+  const billMark = (st, note) => `<span class="bill-mark">🧾 <b>${BILL_LABEL[st]}</b>${note ? ` · ${esc(note)}` : ''}</span>`;
   const canCost = (p) => state.user.role === 'admin' || (insured(p) ? can('charges.insurance') : can('charges.write'));
   const costWho = (p) => (insured(p) ? 'the secretary enters the cost (insurance patient)' : 'the dentist enters the cost');
   // A cost line: billed to the patient, or an insurance claim (waiting / cleared / rejected -> patient pays)
@@ -950,7 +984,7 @@
           ${v && !a && can('visits.write') ? ` <button class="btn sm" data-edit="${v.id}">Edit</button>` : ''}
           ${v && can('visits.delete') ? ` <button class="btn sm danger" data-del="${v.id}" title="Delete this visit's notes">✕</button>` : ''}</div></div>
         ${notes.length ? `<dl class="details">${notes.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl>` : ''}
-        ${v && (v.charges.length || v.payments.length) ? `<div class="visit-pay">${v.charges.map(chargeLine).join('')}${v.payments.map(payLine).join('')}</div>` : ''}
+        ${v && (v.charges.length || v.payments.length || v.bill_status) ? `<div class="visit-pay">${v.bill_status ? billMark(v.bill_status, v.bill_note) : ''}${v.charges.map(chargeLine).join('')}${v.payments.map(payLine).join('')}</div>` : ''}
         ${v && v.images.length ? `<div class="visit-photos" data-vid="${v.id}">${v.images.map((img, i) => `<div class="mini-thumb" data-idx="${i}">${img.mime === 'application/pdf' ? 'PDF' : `<img loading="lazy" src="/api/images/${img.id}/file" alt="">`}</div>`).join('')}</div>` : ''}
       </div>`;
     }
@@ -1245,7 +1279,7 @@
       const ro = !can('visits.write') || !inChair();
       const dflt = v.dentist_id ?? d.appointment.dentist_id ?? (state.user.role === 'dentist' ? state.user.id : '');
       const p = d.patient;
-      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''} · ${p.insurance_limit_cents ? `insurance limit <b>${fmtMoney(p.insurance_limit_cents)}</b>` : '<span class="muted">insurance limit not recorded</span>'}</div>` : '';
+      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''} · ${d.appointment.visit_limit_cents ? `insurance limit for this visit <b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : `<span class="muted">insurance limit for this visit not entered${p.insurance_limit_cents ? ` (last recorded ${fmtMoney(p.insurance_limit_cents)})` : ''}</span>`}</div>` : '';
       el.innerHTML = `<form class="card" id="v-notes"><div class="card-head"><h2>Doctor's notes</h2>
           <span class="saved-note" id="v-saved">${v.updated_at && v.updated_at !== v.created_at ? `Saved ${fmtDateTime(v.updated_at)}` : ''}</span></div>
         ${limitLine}
@@ -1288,7 +1322,7 @@
     function treatBox() {
       const t = d.treatment_info || {};
       const rows = [['🦷 Treatment done', t.treatment], ['🧾 What to charge', t.billing], ['💊 Medicine', t.medicine]].filter(([, x]) => x);
-      if (!rows.length) return started() ? `<div class="treat-box empty-t">🧾 <b>Billing</b>: the dentist hasn't written what to charge yet. It appears here as soon as they save it in their notes.</div>` : '';
+      if (!rows.length) return started() && !(d.bill && d.bill.status) ? `<div class="treat-box empty-t">🧾 <b>Billing</b>: the dentist hasn't written what to charge yet. It appears here as soon as they save it in their notes.</div>` : '';
       return `<div class="treat-box"><div class="treat-h">From ${esc(t.dentist_name || 'the dentist')}${insured(d.patient) ? ' <span class="small muted">· for the insurance claim</span>' : ''}</div>
         <dl class="details">${rows.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl></div>`;
     }
@@ -1313,15 +1347,22 @@
         } else
         html += `<div class="card"><div class="card-head"><h2>Bill &amp; payment</h2>
           ${acc.charged_cents && acc.balance_cents <= 0 ? '<span class="badge done">Fully paid</span>' : total ? `<span class="badge done">Paid ${fmtMoney(total)} today</span>`
+            : d.bill && d.bill.status && !d.charges.length ? `<span class="badge done">${BILL_LABEL[d.bill.status]}</span>`
             : !acc.charged_cents && acc.insurance_pending_cents ? '<span class="badge payment">Insurance claim</span>' : `<span class="badge waiting">${ins ? 'Amount not entered' : 'Not paid yet'}</span>`}</div>
           ${acctHtml(d.account, d.patient)}
+          ${ins ? `<div class="ins-limit">🛡 Insurance limit for this visit: ${d.appointment.visit_limit_cents ? `<b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : '<span class="muted">not entered</span>'}
+            ${can('appointments.write') && d.appointment.status !== 'done' ? ` <button type="button" class="link-btn" data-vlimit>${d.appointment.visit_limit_cents ? 'change' : 'enter'}</button>` : ''}</div>` : ''}
           ${!can('visits.read') ? treatBox() : ''}
           <div class="sub-h">${ins ? 'Insurance amount' : 'Treatment cost'}</div>
           ${d.charges.map((c) => `<div class="visit-pay"><span class="chg${c.billed_to === 'insurance' ? ' ins' : ''}">🦷 ${costText(c)}
             ${cw ? ` <button type="button" class="link-btn" data-cedit="${c.id}">edit</button>` : ''}</span></div>`).join('')
+            || (d.bill && d.bill.status ? `<div class="visit-pay">${billMark(d.bill.status, d.bill.note)}${cw ? ' <button type="button" class="link-btn" data-billclear>undo</button>' : ''}</div>` : '')
             || (cw ? '' : !started() && canCost(d.patient) ? lockNote(ins ? 'The insurance amount' : 'The treatment cost') : canCost(d.patient) ? closedNote(ins ? 'Insurance amount' : 'Treatment cost') : `<p class="small muted" style="margin:4px 0">${costWho(d.patient).replace(/^t/, 'T')}.</p>`)}
           ${cw && d.charges.length && !costOpen ? '<button type="button" class="link-btn" id="v-cost-more">+ Add another cost</button>' : ''}
-          ${cw ? `<form id="v-charge" class="charge-form${d.charges.length && !costOpen ? ' hidden' : ''}">
+          ${cw && !d.charges.length && !(d.bill && d.bill.status) ? `<div class="bill-alt"><span class="small muted">Nothing to charge on this visit?</span>
+            <button type="button" class="btn sm" data-bill="already_billed" title="The treatment was billed on an earlier visit">🧾 Already billed</button>
+            <button type="button" class="btn sm" data-bill="no_bill" title="Nothing is charged for this visit">No bill</button></div>` : ''}
+          ${cw && !(d.bill && d.bill.status) ? `<form id="v-charge" class="charge-form${d.charges.length && !costOpen ? ' hidden' : ''}">
             <input name="description" required maxlength="300" placeholder="Treatment, e.g. Root canal 36" value="${d.charges.length ? '' : esc((() => { const t = d.treatment_info || {}; return t.billing ? t.billing.replace(/\s*\n+\s*/g, '; ').slice(0, 300) : d.appointment.reason || ''; })())}">
             <input name="amount" required inputmode="decimal" placeholder="${ins ? 'Insurance amount' : 'Cost'}${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}" style="max-width:${ins ? 180 : 140}px">
             ${ins ? `<input type="hidden" name="billed_to" value="insurance"><span class="small muted" style="align-self:center">🛡 To be paid by ${esc(d.patient.insurance_provider || 'insurance')}</span>
@@ -1498,6 +1539,25 @@
       }
     }
     main.addEventListener('click', async (e) => {
+      const bm = e.target.closest('[data-bill], [data-billclear]');
+      if (bm) {
+        const st = bm.dataset.bill || null;
+        let note = '';
+        if (st) {
+          note = prompt(`Mark this visit as "${BILL_LABEL[st]}"?\n\nNote (optional)${st === 'already_billed' ? ', e.g. billed on 12 Dec with the braces plan' : ', e.g. review, free of charge'}:`, '');
+          if (note === null) return;
+        }
+        try { await api('PUT', `/api/appointments/${d.appointment.id}/bill`, { status: st, note }); toast(st ? `Marked as "${BILL_LABEL[st]}".` : 'Cleared.', 'success'); await refresh(true); }
+        catch (x) { toast(x.message, 'error'); }
+        return;
+      }
+      if (e.target.closest('[data-vlimit]')) {
+        const v = await askVisitLimit({ name: fullName(d.patient), provider: d.patient.insurance_provider, current_cents: d.appointment.visit_limit_cents, last_cents: d.patient.insurance_limit_cents });
+        if (v === null) return;
+        try { await api('PUT', `/api/appointments/${d.appointment.id}`, { insurance_limit: v }); toast('Insurance limit saved.', 'success'); await refresh(true); }
+        catch (x) { toast(x.message, 'error'); }
+        return;
+      }
       const b = e.target.closest('[data-status]');
       if (!b || !b.closest('#v-head')) return;
       const to = b.dataset.status;
@@ -1505,8 +1565,8 @@
       if (to === 'payment') {
         if (!(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
         if (!d.patient.payer_type) { toast('First choose how this patient pays (insurance or cash / other) under Bill & payment.', 'error'); return; }
-        if (!insured(d.patient) && !d.charges.length) {   // cash patients: the cost must be in before the front desk can take payment
-          toast('Enter the treatment cost first: a cash patient can only go to the secretary once the cost is entered.', 'error');
+        if (!insured(d.patient) && !d.charges.length && !(d.bill && d.bill.status)) {   // cash patients: the cost (or "already billed" / "no bill") must be in first
+          toast('Enter the treatment cost first, or choose "Already billed" or "No bill": a cash patient can only go to the secretary once the bill is set.', 'error');
           const c = $('#v-charge', main); if (c) { c.classList.remove('hidden'); c.scrollIntoView({ block: 'center' }); c.amount.focus(); }
           return;
         }
@@ -1514,7 +1574,7 @@
       if (to === 'done' && can('payments.read') && !d.payments.length) {
         const bal = d.account ? d.account.balance_cents : 0;
         const msg = bal > 0 ? `No payment was recorded today. The patient still owes ${fmtMoney(bal)}.\nFinish anyway?`
-          : !d.charges.length ? (insured(d.patient) ? 'No insurance amount has been entered for this visit. Finish anyway?' : 'No treatment cost or payment has been recorded for this visit. Finish anyway?') : null;
+          : !d.charges.length && !(d.bill && d.bill.status) ? (insured(d.patient) ? 'No insurance amount has been entered for this visit. Finish anyway?' : 'No treatment cost or payment has been recorded for this visit. Finish anyway?') : null;
         if (msg && !confirm(msg)) return;
       }
       b.disabled = true;
@@ -1544,6 +1604,14 @@
   // Record a new payment (patient given or picked), or correct an existing one (admin)
   async function paymentModal({ patient = null, payment = null, balance = 0, onSaved }) {
     const ps = await getPaySettings();
+    const dentists = (await getStaff()).filter((x) => x.role === 'dentist');
+    if (payment && payment.paid_dentist_id && !dentists.some((x) => x.id === payment.paid_dentist_id)) dentists.push({ id: payment.paid_dentist_id, full_name: payment.dentist_name });
+    const dentistField = payment && payment.visit_id
+      ? `<div class="field"><span>Dentist</span><div class="small" style="padding:9px 0">${esc(payment.dentist_name || 'No dentist')} <span class="muted">(from the visit)</span></div></div>`
+      : `<label class="field"><span>Dentist (whose work this pays for)</span><select name="dentist_id">
+          ${payment ? '' : '<option value="">Dentist of their last visit</option>'}
+          ${dentists.map((x) => `<option value="${x.id}" ${payment && payment.paid_dentist_id === x.id ? 'selected' : ''}>${esc(x.full_name)}</option>`).join('')}
+          <option value="none" ${payment && !payment.paid_dentist_id ? 'selected' : ''}>No dentist</option></select></label>`;
     const fixed = patient || (payment && { id: payment.patient_id, first_name: payment.first_name, last_name: payment.last_name, file_no: payment.file_no });
     // Hidden options stay selectable only on a payment that already uses them
     const methods = ps.methods.filter((m) => m.active || (payment && m.id === payment.method_id));
@@ -1564,6 +1632,7 @@
             || '<span class="small muted">No payment options are set up. An administrator can add them on the Payments page.</span>'}</div></div>
           ${fld('description', 'For (treatment / service)', payment?.description, { placeholder: 'e.g. Filling 36, consultation, cleaning' })}
           ${fld('reference', 'Receipt / transaction no.', payment?.reference, { placeholder: 'optional' })}
+          ${dentistField}
         </div>`,
       onSubmit: async (d) => {
         if (!d.patient_id) throw new Error('Choose a patient first.');
@@ -1628,11 +1697,12 @@
   function paymentsTable(list, showPatient) {
     if (!list.length) return '<div class="empty">No payments.</div>';
     const ed = can('payments.edit');
-    return `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th>${showPatient ? '<th>Patient</th>' : ''}<th class="num">Amount</th><th>Paid by</th>
+    return `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th>${showPatient ? '<th>Patient</th>' : ''}<th class="num">Amount</th><th>Paid by</th><th>Dentist</th>
       <th class="hide-sm">For</th><th class="hide-sm">Receipt / ref.</th><th class="hide-sm">Received by</th>${ed ? '<th></th>' : ''}</tr></thead><tbody>
       ${list.map((y) => `<tr><td class="nowrap">${fmtDate(y.paid_on)}</td>
         ${showPatient ? `<td><a href="#/patients/${y.patient_id}"><b>${esc(fullName(y))}</b></a> <span class="small muted nowrap">${esc(y.file_no)}</span></td>` : ''}
         <td class="num nowrap"><b>${fmtMoney(y.amount_cents)}</b></td><td><span class="badge">${esc(y.method_name)}</span></td>
+        <td class="small nowrap">${y.dentist_name ? esc(y.dentist_name) : '<span class="muted">—</span>'}</td>
         <td class="hide-sm">${esc(y.description || '—')}</td><td class="small hide-sm">${esc(y.reference || '—')}</td><td class="small hide-sm">${esc(y.received_by_name || '—')}</td>
         ${ed ? `<td class="nowrap"><button class="btn sm" data-yedit="${y.id}">Correct</button> <button class="btn sm danger" data-ydel="${y.id}">✕</button></td>` : ''}</tr>`).join('')}
       </tbody></table></div>`;
@@ -1660,7 +1730,7 @@
         <label class="small muted">to <input type="date" id="y-to" style="width:auto"></label>
         <button class="btn sm" data-range="today">Today</button><button class="btn sm" data-range="yesterday">Yesterday</button>
         <button class="btn sm" data-range="month">This month</button></div>
-        <div id="ytotals"></div><div id="ylist"></div></div>
+        <div id="ytotals"></div><div id="ydent"></div><div id="ylist"></div></div>
       <div class="card"><div class="card-head"><h2>Balances still owed</h2></div><div id="ybal"></div></div>
       <div class="card"><div class="card-head"><h2>🛡 Insurance to be claimed</h2>${can('claims.manage') ? '<a class="btn sm" href="#/claims">Manage claims →</a>' : ''}</div>
         <p class="small muted" style="margin-top:0">Amounts insurance companies still have to pay. They are not owed by the patients and are not in the totals above${can('claims.manage') ? '; mark them as cleared or rejected on the Insurance claims page' : '; the administrator clears them when the insurer pays'}.</p>
@@ -1674,15 +1744,32 @@
         <form id="y-currency" style="display:flex;gap:8px;align-items:end;margin-top:18px;max-width:480px">
           <label class="field" style="flex:1"><span>Currency shown before amounts</span><input name="currency" maxlength="10" placeholder="e.g. KES, USD, $, €"></label>
           <button class="btn">Save currency</button></form></div>` : ''}`;
-    let list = [];
+    let list = []; let all = []; let byDentist = []; let lastLabel = '';
+    if (state.payDentist === undefined) state.payDentist = null;   // null: all dentists; a dentist's id; or 'none'
+    const dkey = (id) => (id ? String(id) : 'none');
+    function showPayments(label) {
+      const f = state.payDentist;
+      list = f ? all.filter((y) => dkey(y.paid_dentist_id) === f) : all;
+      const byMethod = {};
+      for (const y of list) byMethod[y.method_name] = (byMethod[y.method_name] || 0) + y.amount_cents;
+      const picked = f && byDentist.find((d) => dkey(d.id) === f);
+      $('#ytotals', main).innerHTML = totalsHtml({ payments: list, total_cents: list.reduce((t, y) => t + y.amount_cents, 0),
+        by_method: Object.entries(byMethod).map(([name, cents]) => ({ name, cents })).sort((a, b) => b.cents - a.cents) },
+        picked ? `${label} · ${picked.name}` : label);
+      $('#ydent', main).innerHTML = byDentist.length ? `<div class="lbl" style="margin:-4px 0 6px">By dentist <span class="small muted">· click one to see only their payments</span></div>
+        <div class="dent-tiles">${byDentist.map((d) => `<button type="button" class="dent-tile${f === dkey(d.id) ? ' on' : ''}" data-dent="${dkey(d.id)}">
+          <span class="v">${fmtMoney(d.cents)}</span><span class="l">${esc(d.name)} · ${d.count} payment${d.count === 1 ? '' : 's'}</span></button>`).join('')}
+          ${f ? '<button type="button" class="btn sm" data-dent="">Show all dentists</button>' : ''}</div>` : '';
+      $('#ylist', main).innerHTML = paymentsTable(list, true);
+    }
     async function load() {
       const ps = await getPaySettings();
       $('#y-from', main).value = range.from; $('#y-to', main).value = range.to;
       const r = await api('GET', `/api/payments?from=${range.from}&to=${range.to}`);
-      list = r.payments;
+      all = r.payments; byDentist = r.by_dentist || [];
       const label = range.from === range.to ? (range.from === today() ? 'Received today' : `Received on ${fmtDate(range.from)}`) : `Received ${fmtDate(range.from)} – ${fmtDate(range.to)}`;
-      $('#ytotals', main).innerHTML = totalsHtml(r, label);
-      $('#ylist', main).innerHTML = paymentsTable(list, true);
+      if (state.payDentist && !byDentist.some((d) => dkey(d.id) === state.payDentist)) state.payDentist = null;
+      showPayments(label); lastLabel = label;
       const bals = await api('GET', '/api/balances');
       $('#ybal', main).innerHTML = bals.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Patient</th><th>Phone</th><th class="num hide-sm">Total cost</th><th class="num hide-sm">Paid</th><th class="num">Balance</th><th class="hide-sm">Last paid</th></tr></thead><tbody>
         ${bals.map((b) => `<tr><td><a href="#/patients/${b.id}"><b>${esc(fullName(b))}</b></a> <span class="small muted nowrap">${esc(b.file_no)}</span></td>
@@ -1728,6 +1815,8 @@
         if (k === 'month') setRange(monthStart(), today());
         return;
       }
+      const dt = e.target.closest('[data-dent]');
+      if (dt) { state.payDentist = dt.dataset.dent && dt.dataset.dent !== state.payDentist ? dt.dataset.dent : null; showPayments(lastLabel); return; }
       if (e.target.closest('#ylist')) return paymentsTableClick(e, list, load);
       const methods = state.pay ? state.pay.methods : [];
       const pick = (attr) => { const b = e.target.closest(`[${attr}]`); return b && methods.find((x) => x.id === Number(b.getAttribute(attr))); };
