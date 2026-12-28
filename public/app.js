@@ -25,7 +25,7 @@
     secretary: "Register/edit patients, appointments & check-in, record amounts paid, set treatment costs for insurance patients. No photos, clinical notes, doctor's notes or old records.",
     assistant: "View patients, visit notes, doctor's notes and old records, upload images, view appointments.",
   };
-  const STATUS_LABEL = { scheduled: 'Scheduled', waiting: 'Waiting', in_chair: 'In chair', payment: 'Payment', done: 'Done', cancelled: 'Cancelled', no_show: 'No-show' };
+  const STATUS_LABEL = { requested: 'Awaiting approval', scheduled: 'Scheduled', waiting: 'Waiting', in_chair: 'In chair', payment: 'Payment', done: 'Done', cancelled: 'Cancelled', no_show: 'Missed' };
   const IMAGE_CATEGORIES = ['Intraoral photo', 'Extraoral photo', 'X-ray (periapical)', 'X-ray (bitewing)', 'OPG / Panoramic', 'CBCT', 'Document / Form', 'Other'];
   const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'application/pdf'];
 
@@ -173,6 +173,14 @@
   };
 
   // Allergies and medical conditions: shown in red wherever the patient is in front of someone
+  // Red list: the patient missed an appointment; new bookings by the front desk wait for a dentist's approval
+  const redTag = (p) => p && p.redlisted_at ? `<span class="red-tag" title="${esc(p.redlist_note || 'Missed an appointment')}">⛔ Red-listed</span>` : '';
+  function redBanner(p) {
+    if (!p.redlisted_at) return '';
+    return `<div class="red-banner" role="alert"><div><b>⛔ Red-listed</b> since ${fmtDate(p.redlisted_at.slice(0, 10))}${p.redlist_note ? `: ${esc(p.redlist_note)}` : ''}.
+      <span class="small">${can('redlist.manage') ? 'Bookings you make are approved straight away.' : 'New bookings wait for a dentist to approve them.'} The patient comes off the list when they next attend.</span></div>
+      ${can('redlist.manage') ? `<button class="btn sm" data-redclear="${p.id}">Remove from red list</button>` : ''}</div>`;
+  }
   function medAlert(p) {
     const rows = [['Allergies', p.allergies], ['Medical conditions', p.medical_history]].filter((r) => r[1] && r[1].trim());
     if (!rows.length) return '';
@@ -246,6 +254,20 @@
     if (v.refresh) v.refresh().catch((e) => toast(e.message, 'error'));
   }, 250);
 
+  document.addEventListener('click', async (e) => {
+    const ap = e.target.closest('[data-approve]'), de = e.target.closest('[data-decline]'), rc = e.target.closest('[data-redclear]');
+    if (!ap && !de && !rc) return;
+    e.preventDefault(); e.stopPropagation();
+    const b = ap || de || rc; b.disabled = true;
+    try {
+      if (rc) { if (!confirm('Take this patient off the red list? Their bookings will no longer need approval.')) { b.disabled = false; return; }
+        await api('POST', `/api/patients/${rc.dataset.redclear}/redlist/clear`, {}); toast('Taken off the red list.', 'success'); }
+      else if (ap) { await api('PUT', `/api/appointments/${ap.dataset.approve}`, { status: 'scheduled' }); toast('Booking approved.', 'success'); }
+      else { if (!confirm('Decline this booking? It will be cancelled.')) { b.disabled = false; return; }
+        await api('PUT', `/api/appointments/${de.dataset.decline}`, { status: 'cancelled' }); toast('Booking declined.'); }
+      if (state.view && state.view.refresh) await state.view.refresh();
+    } catch (x) { toast(x.message, 'error'); b.disabled = false; }
+  });
   function onLiveEvent(ev) {
     if (ev.type === 'hello') return;
     if (ev.type === 'logout') { forceLogout('An administrator changed your account. Please log in again.'); return; }
@@ -255,6 +277,7 @@
     const nowWaiting = ev.type === 'appointment' && ev.status === 'waiting' && (ev.action === 'created' || /arrived/.test(ev.summary || ''));
     if (!mine && !forOtherDentist) {
       if (dentist && nowWaiting) toast(`🔔 ${ev.dentist_id ? 'Your patient' : 'For any dentist'}: ${ev.summary}`, 'alert');
+      else if (ev.type === 'appointment' && ev.status === 'requested' && ev.action === 'created' && can('redlist.manage')) toast(`🔔 Approval needed: ${ev.by} ${ev.summary}. See Today.`, 'alert');
       else if (ev.type === 'appointment' && ev.status === 'payment' && can('payments.write') && /ready for payment/.test(ev.summary || '')) toast(`🔔 ${ev.by}: ${ev.summary}`, 'alert');
       else if (ev.summary) toast(`${ev.by}: ${ev.summary}`);
     }
@@ -446,10 +469,16 @@
         ${can('patients.write') ? '<a class="btn" href="#/patients/new">+ New patient</a>' : ''}</div></div>
       ${can('patients.read') ? `<div class="card today-search"><input id="dq" type="search" placeholder="Find a patient: name, phone or file number…" autocomplete="off">
         <div id="dq-res" class="picker-results hidden"></div></div>` : ''}
-      ${can('appointments.read') ? '<div class="board" id="board"></div>' : ''}`;
+      ${can('appointments.read') ? '<div id="approvals"></div><div class="board" id="board"></div>' : ''}`;
 
     async function load() {
       if (!can('appointments.read')) return;
+      // bookings for red-listed patients that wait for a dentist's approval (any date)
+      const reqs = await api('GET', '/api/appointment-requests');
+      $('#approvals', main).innerHTML = reqs.length ? `<div class="card approvals"><div class="card-head"><h2>⛔ ${can('redlist.manage') ? 'Bookings waiting for your approval' : 'Bookings waiting for a dentist to approve'} <span class="lane-n">${reqs.length}</span></h2></div>
+        <p class="small muted" style="margin-top:0">These patients missed an earlier appointment (red-listed).</p>
+        ${reqs.map((a) => `<div class="appr-row"><span><b>${fmtAppt(a.start_at)}</b> · <a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a>${a.reason ? ` · ${esc(a.reason)}` : ''} <span class="small muted">· ${esc(a.dentist_name || 'any dentist')}${a.redlist_note ? ` · ${esc(a.redlist_note)}` : ''}</span></span>
+          <span class="nowrap">${approveBtns(a)}</span></div>`).join('')}</div>` : '';
       let appts = await api('GET', `/api/appointments?date=${today()}`);
       if (state.user.role === 'dentist') appts = appts.filter((a) => !a.dentist_id || a.dentist_id === state.user.id);
       const lanes = [['scheduled', 'Booked'], ['waiting', 'Waiting'], ['in_chair', 'In the chair'], ['payment', 'Payment'], ['done', 'Finished']];
@@ -470,7 +499,7 @@
           <div class="n">${esc(fullName(a))}</div>
           ${a.reason ? `<div class="small muted">${esc(a.reason)}</div>` : ''}
           ${payerTag(a)}
-          ${a.allergies || a.medical_history ? `<div class="med-pills">${medPills(a, true)}</div>` : ''}
+          ${a.allergies || a.medical_history || a.redlisted_at ? `<div class="med-pills">${redTag(a)} ${medPills(a, true)}</div>` : ''}
           ${act(a, st)}
           </a>`).join('') || '<div class="small muted" style="padding:4px">—</div>'}</div>`;
       }).join('');
@@ -519,7 +548,7 @@
       const list = await api('GET', `/api/patients?q=${encodeURIComponent(q)}&limit=200`);
       $('#rows', main).innerHTML = list.map((p) => `<tr class="click" data-id="${p.id}">
         <td class="nowrap"><span class="code">${esc(p.file_no)}</span></td>
-        <td><b>${esc(fullName(p))}</b>${p.allergies || p.medical_history ? `<div class="med-pills">${medPills(p)}</div>` : ''}</td>
+        <td><b>${esc(fullName(p))}</b>${p.allergies || p.medical_history || p.redlisted_at ? `<div class="med-pills">${redTag(p)} ${medPills(p)}</div>` : ''}</td>
         <td class="hide-sm">${age(p.dob) ?? '—'}${p.gender ? ` / ${esc(p.gender[0])}` : ''}</td>
         <td class="nowrap">${esc(p.phone || '—')}</td><td class="hide-sm">${fmtDate(p.last_visit)}</td></tr>`).join('')
         || `<tr><td colspan="5" class="empty">${q ? 'No patient matches this search.' : 'No patients registered yet.'}</td></tr>`;
@@ -641,7 +670,7 @@
           ${can('appointments.write') ? `<button class="btn primary" id="p-checkin">Check in now</button><button class="btn" id="p-book">Book appointment</button>` : ''}
           ${can('records.read') && p.record_count ? `<a class="btn" href="#/records/patient/${id}">🗂 Old records (${p.record_count})</a>` : ''}
         </div></div>
-        ${medAlert(p)}</div>`;
+        ${redBanner(p)}${medAlert(p)}</div>`;
       const ci = $('#p-checkin', main), bk = $('#p-book', main);
       if (ci) ci.onclick = () => appointmentModal({ patient: p, checkIn: true, onSaved: refresh });
       if (bk) bk.onclick = () => appointmentModal({ patient: p, onSaved: refresh });
@@ -910,11 +939,11 @@
         <div class="visit-pay">${payLine(en.payment)}</div></div>`;
       const a = en.appointment, v = en.visit;
       if (v) imgs[v.id] = v.images;
-      const notes = v ? [['Complaint', v.complaint], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Notes', v.notes]].filter((r) => r[1]) : [];
+      const notes = v ? [['Complaint', v.complaint], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Billing', v.billing], ['Medicine', v.medicine], ['Notes', v.notes]].filter((r) => r[1]) : [];
       const status = a && a.status !== 'done' ? ` <span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span>` : '';
       return `<div class="visit"><div class="visit-head">
         <div><b>${fmtDate(v ? (a ? a.start_at.slice(0, 10) : v.visit_date) : a.start_at.slice(0, 10))}</b>${(v && v.dentist_name) || (a && a.dentist_name) ? ` · ${esc((v && v.dentist_name) || a.dentist_name)}` : ''}
-          ${v && v.teeth ? ` · teeth <span class="code">${esc(v.teeth)}</span>` : ''}${status}
+          ${status}
           ${a && a.reason && !(v && v.complaint) ? `<div class="small muted">${esc(a.reason)}</div>` : ''}</div>
         <div class="nowrap">${a && mayOpen(a) ? `<a class="btn sm" href="#/visit/${a.id}">Open</a>` : ''}
           ${v && !a && can('visits.write') ? ` <button class="btn sm" data-edit="${v.id}">Edit</button>` : ''}
@@ -971,13 +1000,15 @@
       title: v ? 'Edit visit note' : 'New visit note', wide: true,
       body: `<div class="form-grid cols-3">
         ${fld('visit_date', 'Date', v ? v.visit_date : today(), { type: 'date', req: true })}
-        <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, defDentist)}</select></label>
-        ${fld('teeth', 'Teeth (FDI numbers)', v?.teeth, { placeholder: 'e.g. 36, 37' })}</div>
+        <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, defDentist)}</select></label></div>
         <div class="form-grid" style="margin-top:12px">
         ${fld('complaint', 'Chief complaint', v?.complaint, { textarea: true })}
+        ${fld('investigations', 'Investigations', v?.investigations, { textarea: true })}
         ${fld('diagnosis', 'Diagnosis / findings', v?.diagnosis, { textarea: true })}
         ${fld('treatment', 'Treatment done', v?.treatment, { textarea: true })}
-        ${fld('notes', 'Notes / next steps', v?.notes, { textarea: true })}</div>`,
+        ${fld('billing', 'Billing: what to charge', v?.billing, { textarea: true })}
+        ${fld('medicine', 'Medicine', v?.medicine, { textarea: true })}
+        ${fld('notes', 'Notes / next steps', v?.notes, { textarea: true, full: true })}</div>`,
       onSubmit: async (d) => {
         await api(v ? 'PUT' : 'POST', v ? `/api/visits/${v.id}` : `/api/patients/${pid}/visits`, d);
         toast('Visit note saved.', 'success'); await onSaved();
@@ -1042,10 +1073,10 @@
     const w = can('appointments.write');
     return `<div class="table-wrap"><table class="table"><thead><tr><th>Time</th><th>Patient</th><th class="hide-sm">Reason</th><th class="hide-sm">Dentist</th><th>Status</th><th></th></tr></thead><tbody>
       ${list.map((a) => `<tr><td class="nowrap">${esc(a.start_at.slice(11, 16))}</td>
-        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${medPills(a)}</td>
+        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${redTag(a)} ${medPills(a)}</td>
         <td class="hide-sm">${esc(a.reason || '—')}</td><td class="hide-sm">${esc(a.dentist_name || '—')}</td>
         <td><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span></td>
-        <td class="nowrap">${mayOpen(a) ? `<a class="btn sm primary" href="#/visit/${a.id}">Open</a>${w ? ` <button class="btn sm" data-aedit="${a.id}">Edit</button>` : ''}`
+        <td class="nowrap">${a.status === 'requested' ? approveBtns(a) : mayOpen(a) ? `<a class="btn sm primary" href="#/visit/${a.id}">Open</a>${w ? ` <button class="btn sm" data-aedit="${a.id}">Edit</button>` : ''}`
           : `<span class="small muted">${esc(a.dentist_name || 'Another dentist')}'s patient</span>`}</td></tr>`).join('')}
       </tbody></table></div>`;
   }
@@ -1054,17 +1085,25 @@
     if (ed) appointmentModal({ appt: list.find((a) => a.id === Number(ed.dataset.aedit)), onSaved: reload });
   }
 
+  // A booking for a red-listed patient: a dentist (their own or for any dentist) or the admin approves or declines it
+  const approveBtns = (a) => can('redlist.manage') && mayOpen(a)
+    ? `<button class="btn sm primary" data-approve="${a.id}">✓ Approve</button> <button class="btn sm" data-decline="${a.id}">Decline</button>`
+    : '<span class="small muted">Waiting for the dentist</span>';
   // A dentist opens only their own appointments (or ones for any dentist); others are visible in lists only
   const mayOpen = (a) => state.user.role !== 'dentist' || !a.dentist_id || a.dentist_id === state.user.id;
   // Which visit steps this user may move an appointment to (the server checks the same rules)
   function mayStep(from, to) {
+    if (to === 'requested') return false;   // only a red-listed booking starts there
+    if (from === 'requested') return to === 'cancelled' || (to === 'scheduled' && can('redlist.manage')) || state.user.role === 'admin';
+    if (to === 'no_show') return from === 'scheduled' || from === 'waiting';
     if (to === 'in_chair' || to === 'payment') return can('visits.write');            // dentists only
     if (to === 'done') return can('payments.write') && (from === 'payment' || state.user.role === 'admin');
     return true;
   }
   async function appointmentModal({ patient = null, appt = null, checkIn = false, date = null, onSaved }) {
     const staff = await getStaff();
-    const fixedPatient = patient || (appt && { id: appt.patient_id, first_name: appt.first_name, last_name: appt.last_name, file_no: appt.file_no });
+    const fixedPatient = patient || (appt && { id: appt.patient_id, first_name: appt.first_name, last_name: appt.last_name, file_no: appt.file_no, redlisted_at: appt.redlisted_at, redlist_note: appt.redlist_note });
+    const redNote = (p) => p && p.redlisted_at && !can('redlist.manage') ? `<div class="red-note">⛔ Red-listed${p.redlist_note ? ` (${esc(p.redlist_note)})` : ''}: this booking will wait for a dentist to approve it.</div>` : '';
     const d = appt ? appt.start_at.slice(0, 10) : (date || today());
     const t = appt ? appt.start_at.slice(11, 16) : '09:00';
     const form = openModal({
@@ -1072,7 +1111,7 @@
       submitLabel: checkIn ? 'Check in' : 'Save',
       body: `<input type="hidden" name="patient_id" value="${fixedPatient ? fixedPatient.id : ''}">
         <div style="margin-bottom:12px">${fixedPatient
-          ? `<div class="picked"><span><b>${esc(fullName(fixedPatient))}</b> <span class="small muted">${esc(fixedPatient.file_no || '')}</span></span></div>`
+          ? `<div class="picked"><span><b>${esc(fullName(fixedPatient))}</b> <span class="small muted">${esc(fixedPatient.file_no || '')}</span> ${redTag(fixedPatient)}</span></div>${!appt && !checkIn ? redNote(fixedPatient) : ''}`
           : `<label class="field"><span class="req">Patient</span><input id="pp-q" type="search" placeholder="Type name, phone or file number…" autocomplete="off"></label>
              <div id="pp-picked"></div><div id="pp-res" class="picker-results hidden"></div>
              <div class="small muted" style="margin-top:6px">New patient? <a href="#/patients/new" id="pp-new">Register them first</a>.</div>`}</div>
@@ -1087,14 +1126,16 @@
       onSubmit: async (v) => {
         if (!v.patient_id) throw new Error('Choose a patient first.');
         const body = { patient_id: v.patient_id, duration_min: v.duration_min, dentist_id: v.dentist_id || null, reason: v.reason };
+        let saved = null;
         if (appt && v.status) body.status = v.status;
         if (checkIn) { body.start_at = 'now'; body.status = 'waiting'; } else body.start_at = `${v.date}T${v.time}`;
         if (appt) await api('PUT', `/api/appointments/${appt.id}`, body);
         else if (checkIn) {
           const r = await sendCheckIn((override) => api('POST', '/api/appointments', { ...body, override }));
           if (r.usedBooking) { toast('Marked as arrived for their booked appointment.', 'success'); if (onSaved) await onSaved(); return; }
-        } else await api('POST', '/api/appointments', body);
-        toast(checkIn ? 'Patient checked in. They now appear in the waiting room.' : 'Appointment saved.', 'success');
+        } else saved = await api('POST', '/api/appointments', body);
+        if (saved && saved.status === 'requested') toast('This patient is red-listed: the booking was sent to the dentist for approval.', 'alert');
+        else toast(checkIn ? 'Patient checked in. They now appear in the waiting room.' : 'Appointment saved.', 'success');
         if (onSaved) await onSaved();
       },
     });
@@ -1113,14 +1154,14 @@
       try {
         const list = await api('GET', `/api/patients?q=${encodeURIComponent(term)}&limit=15`);
         res.classList.remove('hidden');
-        res.innerHTML = list.map((p) => `<button type="button" data-pid="${p.id}" data-name="${esc(fullName(p))}" data-file="${esc(p.file_no)}"><b>${esc(fullName(p))}</b>
+        res.innerHTML = list.map((p) => `<button type="button" data-pid="${p.id}" data-name="${esc(fullName(p))}" data-file="${esc(p.file_no)}" data-red="${p.redlisted_at ? 1 : ''}"><b>${esc(fullName(p))}</b> ${redTag(p)}
           <span class="small muted">${esc(p.file_no)} · ${esc(p.phone || 'no phone')}</span></button>`).join('') || '<div class="small muted" style="padding:8px">No match.</div>';
       } catch (x) { toast(x.message, 'error'); }
     }, 200));
     res.onclick = (e) => {
       const b = e.target.closest('[data-pid]'); if (!b) return;
       hidden.value = b.dataset.pid;
-      $('#pp-picked', form).innerHTML = `<div class="picked" style="margin-top:8px"><span><b>${esc(b.dataset.name)}</b> <span class="small muted">${esc(b.dataset.file)}</span></span><span class="small">✓ selected</span></div>`;
+      $('#pp-picked', form).innerHTML = `<div class="picked" style="margin-top:8px"><span><b>${esc(b.dataset.name)}</b> <span class="small muted">${esc(b.dataset.file)}</span></span><span class="small">✓ selected</span></div>${!checkIn && b.dataset.red ? redNote({ redlisted_at: 1 }) : ''}`;
       res.classList.add('hidden'); q.value = '';
     };
   }
@@ -1178,7 +1219,7 @@
       const n = NEXT[a.status];
       const action = a.status === 'done' ? '<span class="saved-note">✓ This visit is finished.</span>'
         : n && can(n[2]) ? `<button class="btn primary" id="v-next" data-status="${n[0]}">${n[1]}</button>
-          ${a.status === 'scheduled' ? '<button class="btn" data-status="no_show">No-show</button>' : ''}`
+          ${a.status === 'scheduled' && can('appointments.write') ? '<button class="btn" data-status="no_show" title="The patient did not come: they will be red-listed">✕ Missed</button>' : ''}`
         : WAIT[a.status] ? `<span class="q-note">${WAIT[a.status]}</span>` : '';
       // earlier visits (not counting this one) and scanned paper files: tells the dentist whether there is any history to look at
       const prior = Math.max(0, (p.visit_count || 0) - (d.visit_exists ? 1 : 0)), firstVisit = !prior && !p.record_count;
@@ -1205,17 +1246,19 @@
           <span class="saved-note" id="v-saved">${v.updated_at && v.updated_at !== v.created_at ? `Saved ${fmtDateTime(v.updated_at)}` : ''}</span></div>
         <fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
         <div class="form-grid">
-          <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, dflt)}</select></label>
-          ${fld('teeth', 'Teeth (FDI numbers)', v.teeth, { placeholder: 'e.g. 36, 37' })}
+          <label class="field full"><span>Dentist</span><select name="dentist_id" style="max-width:340px">${dentistOptions(staff, dflt)}</select></label>
           ${fld('allergies', '⚠ Allergies', d.patient.allergies, { textarea: true, cls: 'field-alert', placeholder: 'e.g. Penicillin, latex. Leave empty if none.' })}
           ${fld('medical_history', '⚠ Medical conditions', d.patient.medical_history, { textarea: true, cls: 'field-alert', placeholder: 'Diabetes, heart problems, pregnancy, bleeding disorders… Leave empty if none.' })}
           <p class="small muted full" style="margin:-4px 0 0">Allergies and medical conditions are saved to the patient's file, so the red warnings everywhere update too.</p>
-          ${fld('complaint', 'Chief complaint', v.complaint ?? d.appointment.reason, { textarea: true, full: true })}
+          ${fld('complaint', 'Chief complaint', v.complaint ?? d.appointment.reason, { textarea: true })}
+          ${fld('investigations', 'Investigations', v.investigations, { textarea: true, placeholder: 'X-rays, tests done…' })}
+          ${fld('billing', '🧾 Billing: what to charge', v.billing, { textarea: true, cls: 'field-desk', placeholder: 'What the front desk should charge, e.g. Consultation; Extraction 46; X-ray (1)' })}
+          ${fld('medicine', '💊 Medicine', v.medicine, { textarea: true, cls: 'field-desk', placeholder: 'Medicine given or prescribed, e.g. Amoxicillin 500mg 3x daily, 5 days' })}
           ${fld('diagnosis', 'Diagnosis / findings', v.diagnosis, { textarea: true })}
           ${fld('treatment', 'Treatment done', v.treatment, { textarea: true })}
-          ${fld('notes', 'Notes / next steps', v.notes, { textarea: true, full: true, placeholder: 'Prescriptions, advice given, next appointment…' })}
+          ${fld('notes', 'Notes / next steps', v.notes, { textarea: true, full: true, placeholder: 'Advice given, next appointment…' })}
         </div></fieldset>
-        ${can('visits.write') && started() ? '<p class="small muted" style="margin:10px 0 0">🧾 <b>Teeth</b>, <b>Diagnosis</b> and <b>Treatment done</b> are shown to the front desk for the bill and insurance claims.</p>' : ''}
+        ${can('visits.write') && started() ? '<p class="small muted" style="margin:10px 0 0">🧾 <b>Billing</b> and <b>Medicine</b> (blue boxes) are what the front desk sees when the patient is returned to them.</p>' : ''}
         ${!started() ? lockNote('Notes') : can('visits.write') && !inChair() ? closedNote('Notes') : ro ? '<p class="small muted">Read only: only dentists can write notes.</p>' : `<div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:12px">
           <span class="form-error"></span><button class="btn primary">Save notes</button></div>`}</form>`;
       const form = $('#v-notes', el);
@@ -1239,9 +1282,9 @@
     // The dentist's treatment, as the front desk sees it (for the bill / the insurance claim form)
     function treatBox() {
       const t = d.treatment_info || {};
-      const rows = [['Treatment done', t.treatment], ['Teeth', t.teeth], ['Diagnosis', t.diagnosis]].filter(([, x]) => x);
-      if (!rows.length) return started() ? `<div class="treat-box empty-t">🦷 <b>Treatment</b>: the dentist hasn't written it yet. It appears here as soon as they save <i>Treatment done</i> in their notes.</div>` : '';
-      return `<div class="treat-box"><div class="treat-h">🦷 Treatment from ${esc(t.dentist_name || 'the dentist')}${insured(d.patient) ? ' <span class="small muted">· for the insurance claim</span>' : ''}</div>
+      const rows = [['🧾 What to charge', t.billing], ['💊 Medicine', t.medicine]].filter(([, x]) => x);
+      if (!rows.length) return started() ? `<div class="treat-box empty-t">🧾 <b>Billing</b>: the dentist hasn't written what to charge yet. It appears here as soon as they save it in their notes.</div>` : '';
+      return `<div class="treat-box"><div class="treat-h">From ${esc(t.dentist_name || 'the dentist')}${insured(d.patient) ? ' <span class="small muted">· for the insurance claim</span>' : ''}</div>
         <dl class="details">${rows.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl></div>`;
     }
     function renderRight() {
@@ -1274,7 +1317,7 @@
             || (cw ? '' : !started() && canCost(d.patient) ? lockNote(ins ? 'The insurance amount' : 'The treatment cost') : canCost(d.patient) ? closedNote(ins ? 'Insurance amount' : 'Treatment cost') : `<p class="small muted" style="margin:4px 0">${costWho(d.patient).replace(/^t/, 'T')}.</p>`)}
           ${cw && d.charges.length && !costOpen ? '<button type="button" class="link-btn" id="v-cost-more">+ Add another cost</button>' : ''}
           ${cw ? `<form id="v-charge" class="charge-form${d.charges.length && !costOpen ? ' hidden' : ''}">
-            <input name="description" required maxlength="300" placeholder="Treatment, e.g. Root canal 36" value="${d.charges.length ? '' : esc((() => { const t = d.treatment_info || {}; return t.treatment ? `${t.treatment}${t.teeth && !t.treatment.includes(t.teeth) ? ` (${t.teeth})` : ''}` : d.appointment.reason || ''; })())}">
+            <input name="description" required maxlength="300" placeholder="Treatment, e.g. Root canal 36" value="${d.charges.length ? '' : esc((() => { const t = d.treatment_info || {}; return t.billing ? t.billing.replace(/\s*\n+\s*/g, '; ').slice(0, 300) : d.appointment.reason || ''; })())}">
             <input name="amount" required inputmode="decimal" placeholder="${ins ? 'Insurance amount' : 'Cost'}${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}" style="max-width:${ins ? 180 : 140}px">
             ${ins ? `<input type="hidden" name="billed_to" value="insurance"><span class="small muted" style="align-self:center">🛡 To be paid by ${esc(d.patient.insurance_provider || 'insurance')}</span>
               <input name="claim_ref" maxlength="100" placeholder="Claim / approval no. (optional)" style="max-width:220px">` : ''}
@@ -1391,7 +1434,7 @@
             const past = t.entries.filter((e) => e.visit && (!e.appointment || e.appointment.id !== apptId));
             body.innerHTML = past.map((e, i) => {
               const v = e.visit; shown['v' + i] = v.images;
-              const rows = [['Complaint', v.complaint], ['Teeth', v.teeth], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Notes / next steps', v.notes]].filter(([, x]) => x);
+              const rows = [['Complaint', v.complaint], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Billing', v.billing], ['Medicine', v.medicine], ['Notes / next steps', v.notes]].filter(([, x]) => x);
               return `<div class="hd-visit"><div class="hd-visit-h"><b>${fmtDate(v.visit_date)}</b>${v.dentist_name ? ` <span class="small muted">· ${esc(v.dentist_name)}</span>` : ''}</div>
                 ${rows.length ? `<dl class="details">${rows.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl>` : '<div class="small muted">No notes were written for this visit.</div>'}
                 ${v.charges && v.charges.length ? `<div class="visit-pay">${v.charges.map((c) => `<span class="chg${c.billed_to === 'insurance' ? ' ins' : ''}">🦷 ${costText(c)}</span>`).join('')}</div>` : ''}
@@ -1453,6 +1496,7 @@
       const b = e.target.closest('[data-status]');
       if (!b || !b.closest('#v-head')) return;
       const to = b.dataset.status;
+      if (to === 'no_show' && !confirm(`Mark this appointment as missed?\n\n${fullName(d.patient)} will be red-listed: their next booking will need a dentist's approval.`)) return;
       if (to === 'payment') {
         if (!(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
         if (!d.patient.payer_type) { toast('First choose how this patient pays (insurance or cash / other) under Bill & payment.', 'error'); return; }
@@ -1621,7 +1665,7 @@
           Renaming an option also renames it on past payments. An option that has been used can't be deleted, but you can hide it.</p>
         <div id="y-methods"></div>
         <form id="y-add-method" style="display:flex;gap:8px;margin-top:12px;max-width:480px">
-          <input name="name" placeholder="New option, e.g. M-Pesa, Visa, NHIF…" required maxlength="60"><button class="btn primary">Add option</button></form>
+          <input name="name" placeholder="New option, e.g. M-Pesa, Visa…" required maxlength="60"><button class="btn primary">Add option</button></form>
         <form id="y-currency" style="display:flex;gap:8px;align-items:end;margin-top:18px;max-width:480px">
           <label class="field" style="flex:1"><span>Currency shown before amounts</span><input name="currency" maxlength="10" placeholder="e.g. KES, USD, $, €"></label>
           <button class="btn">Save currency</button></form></div>` : ''}`;

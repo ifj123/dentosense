@@ -192,6 +192,13 @@ function addColumn(table, column, definition) {
   }
 }
 addColumn('visits', 'appointment_id', 'INTEGER REFERENCES appointments(id) ON DELETE SET NULL');
+// investigations done, what the front desk should charge, and medicine given / prescribed
+addColumn('visits', 'investigations', 'TEXT');
+// Red list: a patient who missed an appointment. While red-listed, bookings made by the front desk wait for a dentist's approval.
+addColumn('patients', 'redlisted_at', 'TEXT');
+addColumn('patients', 'redlist_note', 'TEXT');
+addColumn('visits', 'billing', 'TEXT');
+addColumn('visits', 'medicine', 'TEXT');
 addColumn('payments', 'visit_id', 'INTEGER REFERENCES visits(id) ON DELETE SET NULL');
 addColumn('images', 'visit_id', 'INTEGER REFERENCES visits(id) ON DELETE SET NULL');
 // How the patient pays: insurance covering treatment, insurance covering consultation only, or cash / other
@@ -212,7 +219,7 @@ db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_visits_appt ON visits(appointment
 // Default payment options on first start; the admin can rename, hide, delete or add more.
 if (db.prepare(`SELECT COUNT(*) AS n FROM payment_methods`).get().n === 0) {
   const ins = db.prepare(`INSERT INTO payment_methods (name, sort, created_at) VALUES (?,?,?)`);
-  ['Cash', 'Mobile money', 'Card', 'Bank transfer', 'Insurance', 'Cheque'].forEach((n, i) => ins.run(n, i, new Date().toISOString()));
+  ['Cash', 'Mobile money', 'Card', 'Bank transfer', 'Cheque'].forEach((n, i) => ins.run(n, i, new Date().toISOString()));
 }
 
 const RECORDS_DIR = path.join(UPLOAD_DIR, 'records');
@@ -261,10 +268,10 @@ function tx(fn) {
 const ROLES = {
   admin: ['users.manage', 'audit.read', 'backup.manage', 'patients.read', 'patients.write', 'patients.delete',
     'visits.read', 'visits.delete', 'notes.read', 'images.read', 'images.write', 'images.delete', 'records.read', 'records.write',
-    'payments.read', 'payments.write', 'payments.edit', 'payments.options', 'charges.write', 'claims.manage', 'appointments.read', 'appointments.write'],
+    'payments.read', 'payments.write', 'payments.edit', 'payments.options', 'charges.write', 'claims.manage', 'appointments.read', 'appointments.write', 'redlist.manage'],
   dentist: ['patients.read', 'patients.write', 'visits.read', 'visits.write', 'notes.read', 'notes.write',
     'images.read', 'images.write', 'images.delete', 'records.read', 'payments.read', 'charges.write',
-    'appointments.read', 'appointments.write'],
+    'appointments.read', 'appointments.write', 'redlist.manage'],
   secretary: ['patients.read', 'patients.write', 'payments.read', 'payments.write', 'charges.insurance',   // no photos: front desk handles bills and payments
     'appointments.read', 'appointments.write'],
   assistant: ['patients.read', 'visits.read', 'notes.read', 'images.read', 'images.write', 'records.read',
@@ -669,7 +676,7 @@ route('GET', '/api/patients', 'patients.read', (ctx) => {
   const q = String(ctx.query.q || '').trim().slice(0, 100);
   const limit = Math.min(Math.max(Number(ctx.query.limit) || 100, 1), 500);
   const like = likeTerm(q);
-  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.updated_at,
+  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.redlisted_at, p.updated_at,
                 (SELECT MAX(visit_date) FROM visits v WHERE v.patient_id = p.id) AS last_visit,
                 (SELECT COUNT(*) FROM images i WHERE i.patient_id = p.id) AS image_count
               FROM patients p
@@ -761,8 +768,8 @@ route('DELETE', '/api/patients/:id', 'patients.delete', async (ctx) => {
 function cleanVisit(b) {
   const v = {
     visit_date: required(b.visit_date, 'Visit date', 10),
-    complaint: str(b.complaint, 2000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
-    teeth: str(b.teeth, 200), notes: str(b.notes, 10000),
+    complaint: str(b.complaint, 2000), investigations: str(b.investigations, 5000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
+    billing: str(b.billing, 3000), medicine: str(b.medicine, 3000), teeth: str(b.teeth, 200), notes: str(b.notes, 10000),
     dentist_id: b.dentist_id ? intId(b.dentist_id) : null,
   };
   if (!isDate(v.visit_date)) throw new HttpError(400, 'Visit date is not a valid date.');
@@ -833,7 +840,7 @@ route('GET', '/api/patients/:id/timeline', 'patients.read', (ctx) => {
   const pays = seePay ? all(`${PAYMENT_SELECT} WHERE y.patient_id = ? ORDER BY y.id`, pid) : [];
   const chgs = seePay ? all(`${CHARGE_SELECT} WHERE c.patient_id = ? ORDER BY c.id`, pid) : [];
   const imgs = seeImg ? all(`${IMAGE_SELECT} WHERE i.patient_id = ? AND i.visit_id IS NOT NULL ORDER BY i.id`, pid) : [];
-  const NOTE_FIELDS = ['complaint', 'diagnosis', 'treatment', 'teeth', 'notes'];
+  const NOTE_FIELDS = ['complaint', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'notes'];   // (the old teeth field is no longer shown)
   const visitOut = (v) => {
     const o = { id: v.id, visit_date: v.visit_date, dentist_id: v.dentist_id, dentist_name: v.dentist_name, appointment_id: v.appointment_id,
       payments: pays.filter((y) => y.visit_id === v.id), charges: chgs.filter((c) => c.visit_id === v.id), images: imgs.filter((i) => i.visit_id === v.id) };
@@ -845,7 +852,7 @@ route('GET', '/api/patients/:id/timeline', 'patients.read', (ctx) => {
   const upcoming = []; const entries = [];
   for (const a of appts) {
     const v = visitByAppt.get(a.id);
-    if (!v && a.status === 'scheduled' && a.start_at.slice(0, 10) >= today) { upcoming.push(a); continue; }
+    if (!v && (a.status === 'scheduled' || a.status === 'requested') && a.start_at.slice(0, 10) >= today) { upcoming.push(a); continue; }
     entries.push({ date: a.start_at, appointment: a, visit: v ? visitOut(v) : null });
   }
   const apptIds = new Set(appts.map((a) => a.id));
@@ -874,7 +881,7 @@ route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
     account: can(ctx.user, 'payments.read') ? accountOf(appointment.patient_id) : null,
     images: v && can(ctx.user, 'images.read') ? all(`${IMAGE_SELECT} WHERE i.visit_id = ? ORDER BY i.id`, v.id) : [],
     // what the front desk needs for the bill and the insurance claim, without the rest of the clinical notes
-    treatment_info: v && can(ctx.user, 'payments.read') ? { teeth: v.teeth, diagnosis: v.diagnosis, treatment: v.treatment, dentist_name: v.dentist_name, updated_at: v.updated_at } : null,
+    treatment_info: v && can(ctx.user, 'payments.read') ? { billing: v.billing, medicine: v.medicine, dentist_name: v.dentist_name, updated_at: v.updated_at } : null,
   };
 });
 
@@ -886,10 +893,10 @@ route('PUT', '/api/appointments/:id/visit', 'visits.write', async (ctx) => {
   const v0 = ensureVisit(apptId, ctx.user);
   // Fields that were not sent keep their current value
   const merged = {};
-  for (const k of ['visit_date', 'complaint', 'diagnosis', 'treatment', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
+  for (const k of ['visit_date', 'complaint', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
   const v = cleanVisit(merged);
-  run(`UPDATE visits SET visit_date = ?, complaint = ?, diagnosis = ?, treatment = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
-    v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
   // allergies and medical conditions are written in the visit notes but kept on the patient, so every red warning stays current
   if (b.allergies !== undefined || b.medical_history !== undefined) {
     const pt = get(`SELECT allergies, medical_history FROM patients WHERE id = ?`, v0.patient_id);
@@ -911,8 +918,8 @@ route('POST', '/api/patients/:id/visits', 'visits.write', async (ctx) => {
   getPatient(pid);
   const v = cleanVisit(await ctx.body());
   const now = nowIso();
-  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, diagnosis, treatment, teeth, notes, dentist_id, created_by, created_at, updated_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth,
+  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, investigations, diagnosis, treatment, billing, medicine, teeth, notes, dentist_id, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth,
   v.notes, v.dentist_id, ctx.user.id, now, now).lastInsertRowid);
   audit(ctx.user, 'visit.create', 'patient', pid, `Visit ${v.visit_date} for ${patientName(pid)}`);
   broadcast(ctx.user, { type: 'visit', action: 'created', id, patient_id: pid, summary: `added a visit note for ${patientName(pid)}` });
@@ -923,9 +930,11 @@ route('PUT', '/api/visits/:id', 'visits.write', async (ctx) => {
   const id = intId(ctx.params.id);
   const old = get(`SELECT * FROM visits WHERE id = ?`, id);
   if (!old) throw new HttpError(404, 'Visit not found.');
-  const v = cleanVisit(await ctx.body());
-  run(`UPDATE visits SET visit_date = ?, complaint = ?, diagnosis = ?, treatment = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
-    v.visit_date, v.complaint, v.diagnosis, v.treatment, v.teeth, v.notes, v.dentist_id, nowIso(), id);
+  const body = await ctx.body();
+  for (const k of ['investigations', 'billing', 'medicine', 'teeth']) if (body[k] === undefined) body[k] = old[k];   // not on every form: keep what is stored
+  const v = cleanVisit(body);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), id);
   audit(ctx.user, 'visit.update', 'patient', old.patient_id, `Visit ${v.visit_date} for ${patientName(old.patient_id)}`);
   broadcast(ctx.user, { type: 'visit', action: 'updated', id, patient_id: old.patient_id, summary: `updated a visit note for ${patientName(old.patient_id)}` });
   return get(`${VISIT_SELECT} WHERE v.id = ?`, id);
@@ -1455,22 +1464,25 @@ route('POST', '/api/claims/:id/reject', 'claims.manage', async (ctx) => {
 // ---------------------------------------------------------------------------
 // API: appointments & today's queue
 // ---------------------------------------------------------------------------
-const APPT_STATUSES = ['scheduled', 'waiting', 'in_chair', 'payment', 'done', 'cancelled', 'no_show'];
+const APPT_STATUSES = ['requested', 'scheduled', 'waiting', 'in_chair', 'payment', 'done', 'cancelled', 'no_show'];   // requested: waiting for a dentist's approval (red-listed patient)
 // The visit flow and who moves it on: front desk marks arrival -> ONLY a dentist calls the patient in ->
 // the dentist returns them to the front desk ("payment") -> the front desk takes payment and ends the visit.
 const STEP_RULES = {
   in_chair: { perm: 'visits.write', msg: 'Only a dentist can call a patient in.' },
   payment: { perm: 'visits.write', msg: 'Only the dentist returns the patient to the front desk.', from: ['in_chair', 'payment'] },
+  no_show: { perm: 'appointments.write', msg: 'You cannot mark appointments as missed.', from: ['scheduled', 'waiting', 'no_show'],
+    fromMsg: 'Only a booked or waiting appointment can be marked as missed.' },
   done: { perm: 'payments.write', msg: 'The front desk ends the visit after the payment.', from: ['payment', 'done'],
     fromMsg: 'The dentist must first return the patient to the front desk for payment.' },
 };
+const niceDateTime = (dt) => `${Number(dt.slice(8, 10))} ${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(dt.slice(5, 7)) - 1]} ${dt.slice(0, 4)}, ${dt.slice(11, 16)}`;
 function checkStep(user, from, to) {
   const r = STEP_RULES[to];
   if (!r || from === to) return;
   if (!can(user, r.perm)) throw new HttpError(403, r.msg);
   if (r.from && !r.from.includes(from) && user.role !== 'admin') throw new HttpError(400, r.fromMsg || r.msg);
 }
-const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, d.full_name AS dentist_name
+const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.redlisted_at, p.redlist_note, d.full_name AS dentist_name
                      FROM appointments a JOIN patients p ON p.id = a.patient_id LEFT JOIN users d ON d.id = a.dentist_id`;
 
 route('GET', '/api/appointments', 'appointments.read', (ctx) => {
@@ -1485,7 +1497,7 @@ route('GET', '/api/appointments', 'appointments.read', (ctx) => {
 // ---- Double booking. A dentist can't have two active appointments at overlapping times. When booking ahead
 // this is refused; when checking someone in now, the front desk is warned (and told about the patient's own
 // booking today, if any) and may go ahead anyway with override: true.
-const ACTIVE_STATUSES = ['scheduled', 'waiting', 'in_chair'];
+const ACTIVE_STATUSES = ['requested', 'scheduled', 'waiting', 'in_chair'];   // a booking waiting for approval already holds its slot
 const toMin = (dt) => { const [h, m] = dt.slice(11, 16).split(':').map(Number); return h * 60 + m; };
 const hhmm = (dt) => dt.slice(11, 16);
 function checkDentist(id) {
@@ -1497,7 +1509,7 @@ function checkDentist(id) {
 function dentistClashes(dentistId, start_at, duration, excludeId) {
   if (!dentistId) return [];
   const day = start_at.slice(0, 10); const s = toMin(start_at); const e = s + duration;
-  return all(`${APPT_SELECT} WHERE a.dentist_id = ? AND a.start_at BETWEEN ? AND ? AND a.status IN ('scheduled','waiting','in_chair') AND a.id <> ?
+  return all(`${APPT_SELECT} WHERE a.dentist_id = ? AND a.start_at BETWEEN ? AND ? AND a.status IN ('requested','scheduled','waiting','in_chair') AND a.id <> ?
              ORDER BY a.start_at`, dentistId, `${day}T00:00`, `${day}T23:59`, excludeId || 0)
     .filter((a) => toMin(a.start_at) < e && s < toMin(a.start_at) + a.duration_min);
 }
@@ -1525,7 +1537,9 @@ route('POST', '/api/appointments', 'appointments.write', async (ctx) => {
   getPatient(pid);
   const start_at = b.start_at === 'now' ? localDateTime() : required(b.start_at, 'Date and time', 16);
   if (!isDateTime(start_at)) throw new HttpError(400, 'Invalid date/time.');
-  const status = b.status === 'waiting' ? 'waiting' : 'scheduled';   // new: booked ahead, or checked in now
+  let status = b.status === 'waiting' ? 'waiting' : 'scheduled';   // new: booked ahead, or checked in now
+  // red-listed patient booked ahead by the front desk: the booking waits for a dentist's approval
+  if (status === 'scheduled' && get(`SELECT redlisted_at FROM patients WHERE id = ?`, pid).redlisted_at && !can(ctx.user, 'redlist.manage')) status = 'requested';
   const duration = Math.min(Math.max(Number(b.duration_min) || 30, 5), 480);
   const dentistId = checkDentist(b.dentist_id);
   if (status === 'waiting') checkInWarnings(pid, dentistId, start_at, duration, b.override === true);
@@ -1534,7 +1548,7 @@ route('POST', '/api/appointments', 'appointments.write', async (ctx) => {
   const id = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, created_by, created_at, updated_at)
                          VALUES (?,?,?,?,?,?,?,?,?)`, pid, start_at, duration, dentistId,
   str(b.reason, 300), status, ctx.user.id, now, now).lastInsertRowid);
-  const what = status === 'waiting' ? 'checked in' : `booked ${start_at.replace('T', ' ')} for`;
+  const what = status === 'waiting' ? 'checked in' : status === 'requested' ? `asks a dentist to approve a booking (${start_at.replace('T', ' ')}) for red-listed` : `booked ${start_at.replace('T', ' ')} for`;
   audit(ctx.user, 'appointment.create', 'patient', pid, `${what} ${patientName(pid)}${b.override ? ' (double booking allowed)' : ''}`);
   broadcast(ctx.user, { type: 'appointment', action: 'created', id, patient_id: pid, dentist_id: dentistId, status, summary: `${what} ${patientName(pid)}` });
   return get(`${APPT_SELECT} WHERE a.id = ?`, id);
@@ -1549,6 +1563,12 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   if (!APPT_STATUSES.includes(status)) throw new HttpError(400, 'Invalid status.');
   assertOwnAppt(ctx.user, a);
   checkStep(ctx.user, a.status, status);
+  // a booking for a red-listed patient: only a dentist (or the admin) approves it; anyone may cancel it
+  if (status === 'requested' && a.status !== 'requested') throw new HttpError(400, 'Bookings only wait for approval when a red-listed patient is booked.');
+  if (a.status === 'requested' && status !== 'requested' && status !== 'cancelled') {
+    if (!can(ctx.user, 'redlist.manage')) throw new HttpError(403, 'This patient is red-listed: a dentist must approve the booking first.');
+    if (status !== 'scheduled' && ctx.user.role !== 'admin') throw new HttpError(400, 'Approve the booking first.');
+  }
   // cash / other patients: the dentist must enter the treatment cost before sending the patient to the front desk
   if (status === 'payment' && a.status !== 'payment') {
     const pt = get(`SELECT payer_type FROM patients WHERE id = ?`, a.patient_id);
@@ -1569,11 +1589,32 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   if (moved && ACTIVE_STATUSES.includes(status)) assertNoBookingClash(dentist, start_at, duration, id);
   run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, updated_at = ? WHERE id = ?`,
     status, start_at, duration, dentist, reason, nowIso(), id);
-  const label = { scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'marked as no-show' };
+  // missed -> red-listed; attending (called into the chair) takes them off the list again
+  if (status === 'no_show' && a.status !== 'no_show') run(`UPDATE patients SET redlisted_at = ?, redlist_note = ? WHERE id = ?`, nowIso(), `Missed the appointment of ${niceDateTime(a.start_at)}`, a.patient_id);
+  if (status === 'in_chair' && a.status !== 'in_chair') run(`UPDATE patients SET redlisted_at = NULL, redlist_note = NULL WHERE id = ?`, a.patient_id);
+  const label = { requested: 'waiting for approval', scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'missed the appointment, now red-listed' };
+  if (a.status === 'requested' && status === 'scheduled') label.scheduled = 'approved the booking';
+  if (a.status === 'requested' && status === 'cancelled') label.cancelled = 'declined the booking';
   const summary = status !== a.status ? `${label[status]}: ${patientName(a.patient_id)}` : `changed an appointment for ${patientName(a.patient_id)}`;
   audit(ctx.user, 'appointment.update', 'patient', a.patient_id, summary);
   broadcast(ctx.user, { type: 'appointment', action: 'updated', id, patient_id: a.patient_id, dentist_id: dentist, status, summary });
   return get(`${APPT_SELECT} WHERE a.id = ?`, id);
+});
+
+// Bookings waiting for a dentist's approval (red-listed patients), any date; a dentist sees their own and those for any dentist
+route('GET', '/api/appointment-requests', 'appointments.read', (ctx) => {
+  const rows = all(`${APPT_SELECT} WHERE a.status = 'requested' ORDER BY a.start_at, a.id`);
+  return ctx.user.role === 'dentist' ? rows.filter((a) => !a.dentist_id || a.dentist_id === ctx.user.id) : rows;
+});
+
+// Take a patient off the red list by hand (a dentist or the admin)
+route('POST', '/api/patients/:id/redlist/clear', 'redlist.manage', (ctx) => {
+  const id = intId(ctx.params.id);
+  getPatient(id);
+  run(`UPDATE patients SET redlisted_at = NULL, redlist_note = NULL WHERE id = ?`, id);
+  audit(ctx.user, 'patient.update', 'patient', id, `${patientName(id)}: removed from the red list`);
+  broadcast(ctx.user, { type: 'patient', action: 'updated', id, patient_id: id, summary: `took ${patientName(id)} off the red list` });
+  return getPatient(id);
 });
 
 route('DELETE', '/api/appointments/:id', 'appointments.write', (ctx) => {

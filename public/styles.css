@@ -505,3 +505,16 @@ button.ins-filter.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--
 .treat-box.empty-t { background: #f1f5f9; border-color: var(--line); color: #475569; font-size: .88rem; }
 .treat-h { font-weight: 650; margin-bottom: 4px; }
 .treat-box .details { margin: 0; }
+/* notes the front desk sees (billing, medicine): blue like the box on the secretary's screen */
+.field-desk > span { color: #1d4ed8; font-weight: 700; }
+.field-desk textarea { border-color: #bfd8f8; background: #f5f9ff; }
+.field-desk textarea:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, .15); }
+.treat-box .details dd { white-space: pre-wrap; }
+/* Red list (missed an appointment) and bookings waiting for a dentist's approval */
+.red-tag { display: inline-block; background: #7f1d1d; color: #fff; font-size: .72rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; vertical-align: middle; }
+.red-banner { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; padding: 10px 14px; border-radius: 12px; background: #fef2f2; border: 2px solid #7f1d1d; color: #7f1d1d; }
+.red-banner .small { display: block; color: #991b1b; margin-top: 2px; }
+.red-note { margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: #fef2f2; color: #7f1d1d; font-size: .88rem; font-weight: 600; }
+.badge.requested { background: #fef3c7; color: #92400e; }
+.approvals { border: 2px solid #f59e0b; }
+.appr-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--line); }
