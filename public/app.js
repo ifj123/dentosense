@@ -914,8 +914,8 @@
     }
     const ag = age(p.dob);
     const date = a ? a.start_at.slice(0, 10) : v.visit_date;
-    const rows = [['Chief complaint', v.complaint || (a && a.reason)], ['Examination', v.examination], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis],
-      ['Treatment done', v.treatment], ['Medication', v.medicine], ['Next appointment', v.notes]].filter(([, x]) => x && String(x).trim());
+    const rows = [['Chief complaint', v.complaint || (a && a.reason)], ['Examination', v.examination], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment plan', v.treatment_plan],
+      ['Treatment done', v.treatment], ['Medication', v.medicine], ['Next appointment', v.notes], ['Patient notes', v.patient_notes]].filter(([, x]) => x && String(x).trim());
     const br = (x) => esc(x).replace(/\n/g, '<br>');
     const fr = document.createElement('iframe');
     fr.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
@@ -1042,7 +1042,7 @@
         <div class="visit-pay">${payLine(en.payment)}</div></div>`;
       const a = en.appointment, v = en.visit;
       if (v) imgs[v.id] = v.images;
-      const notes = v ? [['Complaint', v.complaint], ['Examination', v.examination], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Medication', v.medicine], ['Billing', v.billing], ['Next appointment', v.notes]].filter((r) => r[1]) : [];
+      const notes = v ? [['Complaint', v.complaint], ['Examination', v.examination], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment plan', v.treatment_plan], ['Treatment', v.treatment], ['Medication', v.medicine], ['Billing', v.billing], ['Next appointment', v.notes], ['Patient notes', v.patient_notes]].filter((r) => r[1]) : [];
       const status = a && a.status !== 'done' ? ` <span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span>` : '';
       return `<div class="visit"><div class="visit-head">
         <div><b>${fmtDate(v ? (a ? a.start_at.slice(0, 10) : v.visit_date) : a.start_at.slice(0, 10))}</b>${(v && v.dentist_name) || (a && a.dentist_name) ? ` · ${esc((v && v.dentist_name) || a.dentist_name)}` : ''}
@@ -1115,10 +1115,12 @@
         ${fld('examination', 'Examination', v?.examination, { textarea: true })}
         ${fld('investigations', 'Investigations', v?.investigations, { textarea: true })}
         ${fld('diagnosis', 'Diagnosis', v?.diagnosis, { textarea: true })}
+        ${fld('treatment_plan', 'Treatment plan', v?.treatment_plan, { textarea: true })}
         ${fld('treatment', 'Treatment done', v?.treatment, { textarea: true })}
         ${fld('medicine', 'Medication', v?.medicine, { textarea: true })}
-        ${fld('billing', 'Billing: what to charge', v?.billing, { textarea: true, full: true })}
-        ${fld('notes', 'Next appointment', v?.notes, { textarea: true, full: true })}</div>`,
+        ${fld('billing', 'Billing: what to charge', v?.billing, { textarea: true })}
+        ${fld('notes', 'Next appointment', v?.notes, { textarea: true, full: true })}
+        ${fld('patient_notes', 'Patient notes', v?.patient_notes, { textarea: true, full: true })}</div>`,
       onSubmit: async (d) => {
         await api(v ? 'PUT' : 'POST', v ? `/api/visits/${v.id}` : `/api/patients/${pid}/visits`, d);
         toast('Visit note saved.', 'success'); await onSaved();
@@ -1378,10 +1380,12 @@
           ${fld('examination', 'Examination', v.examination, { textarea: true, placeholder: 'Extra-oral and intra-oral findings…' })}
           ${fld('investigations', 'Investigations', v.investigations, { textarea: true, placeholder: 'X-rays, tests done…' })}
           ${fld('diagnosis', 'Diagnosis', v.diagnosis, { textarea: true })}
+          ${fld('treatment_plan', '📋 Treatment plan', v.treatment_plan, { textarea: true, placeholder: 'Planned treatment, e.g. RCT 36 over 2 visits, then crown' })}
           ${fld('treatment', '🦷 Treatment done', v.treatment, { textarea: true, cls: 'field-desk' })}
           ${fld('medicine', '💊 Medication', v.medicine, { textarea: true, cls: 'field-desk', placeholder: 'Medicine given or prescribed, e.g. Amoxicillin 500mg 3x daily, 5 days' })}
-          ${fld('billing', '🧾 Billing: what to charge', v.billing, { textarea: true, full: true, cls: 'field-desk', placeholder: 'What the front desk should charge, e.g. Consultation; Extraction 46; X-ray (1)' })}
+          ${fld('billing', '🧾 Billing: what to charge', v.billing, { textarea: true, cls: 'field-desk', placeholder: 'What the front desk should charge, e.g. Consultation; Extraction 46; X-ray (1)' })}
           ${fld('notes', 'Next appointment', v.notes, { textarea: true, full: true, placeholder: 'e.g. Review in 1 week; continue root canal 36' })}
+          ${fld('patient_notes', '🗒 Patient notes', v.patient_notes, { textarea: true, full: true, placeholder: 'Anything else about the patient, e.g. very anxious, prefers afternoons, advice given' })}
         </div></fieldset>
         ${can('visits.write') && started() ? '<p class="small muted" style="margin:10px 0 0">🦷 <b>Treatment done</b>, 💊 <b>Medication</b> and 🧾 <b>Billing</b> (blue boxes) are what the front desk sees when the patient is returned to them.</p>' : ''}
         ${!started() ? lockNote('Notes') : can('visits.write') && !inChair() ? closedNote('Notes') : ro ? '<p class="small muted">Read only: only dentists can write notes.</p>' : `<div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:12px">
@@ -1566,7 +1570,7 @@
             const past = t.entries.filter((e) => e.visit && (!e.appointment || e.appointment.id !== apptId));
             body.innerHTML = past.map((e, i) => {
               const v = e.visit; shown['v' + i] = v.images;
-              const rows = [['Complaint', v.complaint], ['Examination', v.examination], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment], ['Medication', v.medicine], ['Billing', v.billing], ['Next appointment', v.notes]].filter(([, x]) => x);
+              const rows = [['Complaint', v.complaint], ['Examination', v.examination], ['Investigations', v.investigations], ['Diagnosis', v.diagnosis], ['Treatment plan', v.treatment_plan], ['Treatment', v.treatment], ['Medication', v.medicine], ['Billing', v.billing], ['Next appointment', v.notes], ['Patient notes', v.patient_notes]].filter(([, x]) => x);
               return `<div class="hd-visit"><div class="hd-visit-h"><b>${fmtDate(v.visit_date)}</b>${v.dentist_name ? ` <span class="small muted">· ${esc(v.dentist_name)}</span>` : ''}</div>
                 ${rows.length ? `<dl class="details">${rows.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl>` : '<div class="small muted">No notes were written for this visit.</div>'}
                 ${v.charges && v.charges.length ? `<div class="visit-pay">${v.charges.map((c) => `<span class="chg${c.billed_to === 'insurance' ? ' ins' : ''}">🦷 ${costText(c)}</span>`).join('')}</div>` : ''}

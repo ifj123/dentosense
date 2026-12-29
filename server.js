@@ -195,6 +195,8 @@ addColumn('visits', 'appointment_id', 'INTEGER REFERENCES appointments(id) ON DE
 // investigations done, what the front desk should charge, and medicine given / prescribed
 addColumn('visits', 'investigations', 'TEXT');
 addColumn('visits', 'examination', 'TEXT');
+addColumn('visits', 'treatment_plan', 'TEXT');   // planned treatment (may span several visits)
+addColumn('visits', 'patient_notes', 'TEXT');    // other notes about the patient for this visit
 // VIP appointments: flagged when booking, with a short reason the team sees on the card
 addColumn('appointments', 'vip', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('appointments', 'vip_note', 'TEXT');   // clinical examination findings (between complaint and investigations)
@@ -791,7 +793,7 @@ route('DELETE', '/api/patients/:id', 'patients.delete', async (ctx) => {
 function cleanVisit(b) {
   const v = {
     visit_date: required(b.visit_date, 'Visit date', 10),
-    complaint: str(b.complaint, 2000), examination: str(b.examination, 5000), investigations: str(b.investigations, 5000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
+    complaint: str(b.complaint, 2000), examination: str(b.examination, 5000), treatment_plan: str(b.treatment_plan, 5000), patient_notes: str(b.patient_notes, 5000), investigations: str(b.investigations, 5000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
     billing: str(b.billing, 3000), medicine: str(b.medicine, 3000), teeth: str(b.teeth, 200), notes: str(b.notes, 10000),
     dentist_id: b.dentist_id ? intId(b.dentist_id) : null,
   };
@@ -875,7 +877,7 @@ route('GET', '/api/patients/:id/timeline', 'patients.read', (ctx) => {
   const pays = seePay ? all(`${PAYMENT_SELECT} WHERE y.patient_id = ? ORDER BY y.id`, pid) : [];
   const chgs = seePay ? all(`${CHARGE_SELECT} WHERE c.patient_id = ? ORDER BY c.id`, pid) : [];
   const imgs = seeImg ? all(`${IMAGE_SELECT} WHERE i.patient_id = ? AND i.visit_id IS NOT NULL ORDER BY i.id`, pid) : [];
-  const NOTE_FIELDS = ['complaint', 'examination', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'notes'];   // (the old teeth field is no longer shown)
+  const NOTE_FIELDS = ['complaint', 'examination', 'investigations', 'diagnosis', 'treatment_plan', 'treatment', 'patient_notes', 'billing', 'medicine', 'notes'];   // (the old teeth field is no longer shown)
   const visitOut = (v) => {
     const o = { id: v.id, visit_date: v.visit_date, dentist_id: v.dentist_id, dentist_name: v.dentist_name, appointment_id: v.appointment_id,
       payments: pays.filter((y) => y.visit_id === v.id), charges: chgs.filter((c) => c.visit_id === v.id), images: imgs.filter((i) => i.visit_id === v.id),
@@ -931,10 +933,10 @@ route('PUT', '/api/appointments/:id/visit', 'visits.write', async (ctx) => {
   const v0 = ensureVisit(apptId, ctx.user);
   // Fields that were not sent keep their current value
   const merged = {};
-  for (const k of ['visit_date', 'complaint', 'examination', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
+  for (const k of ['visit_date', 'complaint', 'examination', 'treatment_plan', 'patient_notes', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
   const v = cleanVisit(merged);
-  run(`UPDATE visits SET visit_date = ?, complaint = ?, examination = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
-    v.visit_date, v.complaint, v.examination, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, examination = ?, treatment_plan = ?, patient_notes = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.examination, v.treatment_plan, v.patient_notes, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
   // allergies and medical conditions are written in the visit notes but kept on the patient, so every red warning stays current
   if (b.allergies !== undefined || b.medical_history !== undefined) {
     const pt = get(`SELECT allergies, medical_history FROM patients WHERE id = ?`, v0.patient_id);
@@ -956,8 +958,8 @@ route('POST', '/api/patients/:id/visits', 'visits.write', async (ctx) => {
   getPatient(pid);
   const v = cleanVisit(await ctx.body());
   const now = nowIso();
-  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, examination, investigations, diagnosis, treatment, billing, medicine, teeth, notes, dentist_id, created_by, created_at, updated_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.examination, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth,
+  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, examination, treatment_plan, patient_notes, investigations, diagnosis, treatment, billing, medicine, teeth, notes, dentist_id, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.examination, v.treatment_plan, v.patient_notes, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth,
   v.notes, v.dentist_id, ctx.user.id, now, now).lastInsertRowid);
   audit(ctx.user, 'visit.create', 'patient', pid, `Visit ${v.visit_date} for ${patientName(pid)}`);
   broadcast(ctx.user, { type: 'visit', action: 'created', id, patient_id: pid, summary: `added a visit note for ${patientName(pid)}` });
@@ -969,10 +971,10 @@ route('PUT', '/api/visits/:id', 'visits.write', async (ctx) => {
   const old = get(`SELECT * FROM visits WHERE id = ?`, id);
   if (!old) throw new HttpError(404, 'Visit not found.');
   const body = await ctx.body();
-  for (const k of ['examination', 'investigations', 'billing', 'medicine', 'teeth']) if (body[k] === undefined) body[k] = old[k];   // not on every form: keep what is stored
+  for (const k of ['examination', 'treatment_plan', 'patient_notes', 'investigations', 'billing', 'medicine', 'teeth']) if (body[k] === undefined) body[k] = old[k];   // not on every form: keep what is stored
   const v = cleanVisit(body);
-  run(`UPDATE visits SET visit_date = ?, complaint = ?, examination = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
-    v.visit_date, v.complaint, v.examination, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), id);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, examination = ?, treatment_plan = ?, patient_notes = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.examination, v.treatment_plan, v.patient_notes, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), id);
   audit(ctx.user, 'visit.update', 'patient', old.patient_id, `Visit ${v.visit_date} for ${patientName(old.patient_id)}`);
   broadcast(ctx.user, { type: 'visit', action: 'updated', id, patient_id: old.patient_id, summary: `updated a visit note for ${patientName(old.patient_id)}` });
   return get(`${VISIT_SELECT} WHERE v.id = ?`, id);

@@ -298,6 +298,11 @@ async function main() {
     assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].investigations, 'Periapical X-ray 11', 'investigations stored on the visit');
     assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { examination: 'Fractured 11, mobile' })).status, 200);
     assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].examination, 'Fractured 11, mobile', 'examination stored on the visit');
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { treatment_plan: 'RCT 11 then crown', patient_notes: 'Very anxious' })).status, 200);
+    const tp = (await dent('GET', `/api/patients/${wpid}/visits`)).data[0];
+    assert.deepEqual([tp.treatment_plan, tp.patient_notes, tp.examination], ['RCT 11 then crown', 'Very anxious', 'Fractured 11, mobile'], 'treatment plan and patient notes stored; others kept');
+    const tpd = (await sec('GET', `/api/appointments/${wappt}/visit`)).data;
+    assert.equal(tpd.visit, null, 'the front desk does not see them'); assert.equal(tpd.treatment_info.treatment_plan, undefined);
     assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].investigations, 'Periapical X-ray 11', 'saving one field keeps the others');
     assert.equal(r.data.treatment_info.notes, undefined, 'and nothing else from the notes');
     assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { allergies: 'Latex', medical_history: 'Asthma' })).status, 200, 'allergies written in the visit notes');
