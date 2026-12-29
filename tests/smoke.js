@@ -497,13 +497,16 @@ async function main() {
     assert.equal((await dent('GET', `/api/appointments/${bookA}/visit`)).status, 200, 'own appointment opens');
     assert.equal((await sec('PUT', `/api/appointments/${bookA}`, { status: 'cancelled' })).status, 200);
     assert.equal((await sec('POST', '/api/appointments', { patient_id: pB, start_at: '2099-02-01T10:00', dentist_id: joeId, duration_min: 15 })).status, 200, 'cancelled slots are free again');
-    {   // VIP appointments: flag + short reason, kept when other details change, cleared with the flag
-      const v1 = (await sec('POST', '/api/appointments', { patient_id: pB, start_at: '2099-02-03T10:00', vip: true, vip_note: 'Board member' })).data;
-      assert.equal(v1.vip, 1); assert.equal(v1.vip_note, 'Board member');
-      assert.equal((await sec('PUT', `/api/appointments/${v1.id}`, { reason: 'Cleaning' })).data.vip_note, 'Board member', 'kept on other edits');
-      const v2 = (await sec('PUT', `/api/appointments/${v1.id}`, { vip: false, vip_note: 'x' })).data;
-      assert.equal(v2.vip, 0); assert.equal(v2.vip_note, null, 'not VIP: no reason kept');
-      assert.equal((await sec('POST', '/api/appointments', { patient_id: pB, start_at: '2099-02-04T10:00' })).data.vip, 0, 'not VIP by default');
+    {   // VIP is set on the patient (registration / Edit patient) with a short reason; their appointments carry it
+      assert.equal((await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Vee', last_name: 'Aipee', vip: true })).status, 400, 'a VIP needs a reason');
+      const vp = (await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Vee', last_name: 'Aipee', vip: true, vip_note: 'Board member' })).data;
+      assert.equal(vp.vip, 1); assert.equal(vp.vip_note, 'Board member');
+      const va = (await sec('POST', '/api/appointments', { patient_id: vp.id, start_at: '2099-02-03T10:00' })).data;
+      assert.equal(va.patient_vip, 1); assert.equal(va.patient_vip_note, 'Board member', 'the booking shows the patient is VIP');
+      assert.ok((await sec('GET', '/api/patients?q=Aipee')).data[0].vip, 'patient list shows VIP');
+      const vu = (await sec('PUT', `/api/patients/${vp.id}`, { payer_type: 'cash', first_name: 'Vee', last_name: 'Aipee', vip: false, vip_note: 'x' })).data;
+      assert.equal(vu.vip, 0); assert.equal(vu.vip_note, null, 'not VIP any more: no reason kept');
+      assert.equal((await admin('DELETE', `/api/patients/${vp.id}`)).status, 200);
     }
     // Red list: a missed appointment red-lists the patient; front-desk bookings then wait for a dentist's approval
     const rp = (await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Red', last_name: 'Listed' })).data.id;

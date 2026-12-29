@@ -226,8 +226,9 @@
   // How the patient pays, as a small tag: insurance (treatment / consultation only) or cash / other
   const PAYER_LABEL = { insurance_treatment: 'Insurance: treatment', insurance_consultation: 'Insurance: consultation only', cash: 'Cash / other' };
   // VIP appointments: a gold pill (reason on hover) and the reason line used on cards
-  const vipTag = (a) => a && a.vip ? `<span class="vip-pill" title="${esc(a.vip_note || 'VIP')}">⭐ VIP</span>` : '';
-  const vipNote = (a) => a && a.vip && a.vip_note ? `<div class="vip-note">“${esc(a.vip_note)}”</div>` : '';
+  const vipOf = (x) => !x ? { on: 0 } : 'patient_vip' in x ? { on: x.patient_vip, note: x.patient_vip_note } : { on: x.vip, note: x.vip_note };
+  const vipTag = (x) => vipOf(x).on ? `<span class="vip-pill" title="${esc(vipOf(x).note || 'VIP')}">⭐ VIP</span>` : '';
+  const vipNote = (x) => vipOf(x).on && vipOf(x).note ? `<div class="vip-note">“${esc(vipOf(x).note)}”</div>` : '';
   const payerTag = (p) => p.payer_type && PAYER_LABEL[p.payer_type]
     ? `<span class="payer payer-${p.payer_type.startsWith('insurance') ? 'ins' : 'cash'}">${p.payer_type.startsWith('insurance') ? '🛡' : '💵'} ${PAYER_LABEL[p.payer_type]}${p.payer_type.startsWith('insurance') && p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''}${p.payer_type.startsWith('insurance') && p.insurance_limit_cents ? ` · limit ${fmtMoney(p.insurance_limit_cents)}` : ''}</span>`
     : '<span class="payer payer-unset" title="Edit the patient to choose insurance or cash / other">⚠ Payment type not set</span>';
@@ -535,8 +536,8 @@
       $('#board', main).innerHTML = lanes.map(([st, label]) => {
         const items = appts.filter((a) => a.status === st);
         return `<div class="lane lane-${st}"><h3><span class="lane-dot"></span>${label}<span class="lane-n">${items.length}</span></h3>${items.map((a) => `
-          <a class="qcard${a.vip ? ' vip' : ''}" href="#/visit/${a.id}">${a.vip ? '<span class="vip-ribbon">VIP</span>' : ''}<div class="t">${esc(a.start_at.slice(11, 16))}${a.dentist_name ? ` · ${esc(a.dentist_name)}` : ''}</div>
-          <div class="n">${a.vip ? '<span class="vip-star">★</span> ' : ''}${esc(fullName(a))}</div>
+          <a class="qcard${vipOf(a).on ? ' vip' : ''}" href="#/visit/${a.id}">${vipOf(a).on ? '<span class="vip-ribbon">VIP</span>' : ''}<div class="t">${esc(a.start_at.slice(11, 16))}${a.dentist_name ? ` · ${esc(a.dentist_name)}` : ''}</div>
+          <div class="n">${vipOf(a).on ? '<span class="vip-star">★</span> ' : ''}${esc(fullName(a))}</div>
           ${vipNote(a)}
           ${a.reason ? `<div class="small muted">${esc(a.reason)}</div>` : ''}
           ${payerTag(a)}
@@ -589,7 +590,7 @@
       const list = await api('GET', `/api/patients?q=${encodeURIComponent(q)}&limit=200`);
       $('#rows', main).innerHTML = list.map((p) => `<tr class="click" data-id="${p.id}">
         <td class="nowrap"><span class="code">${esc(p.file_no)}</span></td>
-        <td><b>${esc(fullName(p))}</b>${p.allergies || p.medical_history || p.redlisted_at ? `<div class="med-pills">${redTag(p)} ${medPills(p)}</div>` : ''}</td>
+        <td><b>${esc(fullName(p))}</b> ${vipTag(p)}${p.allergies || p.medical_history || p.redlisted_at ? `<div class="med-pills">${redTag(p)} ${medPills(p)}</div>` : ''}</td>
         <td class="hide-sm">${age(p.dob) ?? '—'}${p.gender ? ` / ${esc(p.gender[0])}` : ''}</td>
         <td class="nowrap">${esc(p.phone || '—')}</td><td class="hide-sm">${fmtDate(p.last_visit)}</td></tr>`).join('')
         || `<tr><td colspan="5" class="empty">${q ? 'No patient matches this search.' : 'No patients registered yet.'}</td></tr>`;
@@ -631,6 +632,11 @@
             ${fld('insurance_provider', 'Insurance provider', p.insurance_provider, { placeholder: 'e.g. NHIF / SHA, AAR, Jubilee' })}
             ${fld('insurance_number', 'Insurance / member no.', p.insurance_number)}
             ${fld('insurance_limit', 'Insurance limit (amount covered)', p.insurance_limit_cents ? (p.insurance_limit_cents / 100).toFixed(2) : '', { placeholder: 'e.g. 50000 (optional)', inputmode: 'decimal' })}</div></div>
+        <div class="vip-box${p.vip ? ' on' : ''}" style="margin-top:14px">
+          <label class="vip-switch"><input type="checkbox" name="vip" ${p.vip ? 'checked' : ''}><span class="vip-knob"></span>
+            <span class="vip-lbl"><b>⭐ VIP patient</b><span class="small muted">Their cards turn gold on every visit, so the whole team knows to give extra care</span></span></label>
+          <label class="field vip-why"><span class="req">Why VIP?</span><input name="vip_note" maxlength="200" value="${esc(p.vip_note || '')}" placeholder="e.g. Board member, referred by Dr Kim, very anxious patient"></label>
+        </div>
         <details class="more" ${hasMore ? 'open' : ''}><summary>More details (contact, emergency, medications…)</summary>
           <div class="form-grid cols-3">
             ${fld('email', 'Email', p.email, { type: 'email' })}
@@ -670,12 +676,15 @@
     const dsel = $('[name=check_in_dentist_id]', form);
     if (dsel) getStaff().then((st) => { dsel.innerHTML = dentistOptions(st); }).catch(() => { });
     form.addEventListener('input', () => { state.dirty = true; });
+    const vipBox = $('.vip-box', form), vipCb = $('[name=vip]', form);
+    vipCb.addEventListener('change', () => { vipBox.classList.toggle('on', vipCb.checked); if (vipCb.checked) $('[name=vip_note]', form).focus(); });
     form.onsubmit = async (e) => {
       e.preventDefault();
       const btn = $('button[type=submit]', form); const err = $('.form-error', form);
       btn.disabled = true; err.textContent = '';
       try {
         const fd = formData(form);
+        if (fd.vip && !String(fd.vip_note || '').trim()) throw new Error('Add a short note on why this patient is VIP.');
         const saved = id ? await api('PUT', `/api/patients/${id}`, fd)
           : fd.check_in ? await sendCheckIn((override) => api('POST', '/api/patients', { ...fd, override }))
           : await api('POST', '/api/patients', fd);
@@ -706,7 +715,7 @@
         <div class="avatar">${esc(initials(p))}</div>
         <div class="info"><h1>${esc(fullName(p))} <span class="code small">${esc(p.file_no)}</span></h1>
           <div class="meta"><span>${a !== null ? `${a} yrs` : 'Age not recorded'}${p.gender ? `, ${esc(p.gender)}` : ''}</span>
-          ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span>Last visit: ${fmtDate(p.last_visit)}</span>${payerTag(p)}
+          ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span>Last visit: ${fmtDate(p.last_visit)}</span>${payerTag(p)}${p.vip ? `<span class="vip-pill big">⭐ VIP${p.vip_note ? ` · ${esc(p.vip_note)}` : ''}</span>` : ''}
           ${p.account && p.account.balance_cents > 0 ? `<span class="owe-chip">Balance due: ${fmtMoney(p.account.balance_cents)}</span>` : ''}</div></div>
         <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap">
           ${can('appointments.write') ? `<button class="btn primary" id="p-checkin">Check in now</button><button class="btn" id="p-book">Book appointment</button>` : ''}
@@ -1184,8 +1193,8 @@
     if (!list.length) return '<div class="empty">No appointments on this day.</div>';
     const w = can('appointments.write');
     return `<div class="table-wrap"><table class="table"><thead><tr><th>Time</th><th>Patient</th><th class="hide-sm">Reason</th><th class="hide-sm">Dentist</th><th>Status</th><th></th></tr></thead><tbody>
-      ${list.map((a) => `<tr${a.vip ? ' class="vip-row"' : ''}><td class="nowrap">${esc(a.start_at.slice(11, 16))}</td>
-        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${vipTag(a)} ${redTag(a)} ${medPills(a)}${a.vip && a.vip_note ? `<div class="small vip-why-row">⭐ ${esc(a.vip_note)}</div>` : ''}</td>
+      ${list.map((a) => `<tr${vipOf(a).on ? ' class="vip-row"' : ''}><td class="nowrap">${esc(a.start_at.slice(11, 16))}</td>
+        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${vipTag(a)} ${redTag(a)} ${medPills(a)}${vipOf(a).on && vipOf(a).note ? `<div class="small vip-why-row">⭐ ${esc(vipOf(a).note)}</div>` : ''}</td>
         <td class="hide-sm">${esc(a.reason || '—')}</td><td class="hide-sm">${esc(a.dentist_name || '—')}</td>
         <td><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span></td>
         <td class="nowrap">${a.status === 'requested' ? approveBtns(a) : mayOpen(a) ? `<a class="btn sm primary" href="#/visit/${a.id}">Open</a>${w ? ` <button class="btn sm" data-aedit="${a.id}">Edit</button>` : ''}`
@@ -1232,18 +1241,12 @@
           ${fld('duration_min', 'Duration', appt ? appt.duration_min : 30, { options: [[15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '1 hour'], [90, '1.5 hours'], [120, '2 hours']] })}
           <label class="field"><span>Dentist</span><select name="dentist_id">${dentistOptions(staff, appt?.dentist_id)}</select></label>
           ${fld('reason', 'Reason', appt?.reason, { full: true, placeholder: 'e.g. Check-up, filling, extraction, cleaning' })}
-          <div class="full vip-box${appt && appt.vip ? ' on' : ''}">
-            <label class="vip-switch"><input type="checkbox" name="vip" ${appt && appt.vip ? 'checked' : ''}><span class="vip-knob"></span>
-              <span class="vip-lbl"><b>⭐ VIP appointment</b><span class="small muted">Gets a gold card so the whole team knows to give extra care</span></span></label>
-            <label class="field vip-why"><span class="req">Why VIP?</span><input name="vip_note" maxlength="200" value="${esc(appt?.vip_note || '')}" placeholder="e.g. Board member, referred by Dr Kim, very anxious patient"></label>
-          </div>
           ${appt ? fld('status', 'Status', appt.status, { options: Object.entries(STATUS_LABEL).filter(([k]) => k === appt.status || mayStep(appt.status, k)) }) : ''}
         </div>
         ${appt ? '<div style="margin-top:10px"><button type="button" class="link-btn danger-text" id="a-del">Delete this appointment</button></div>' : ''}`,
       onSubmit: async (v) => {
         if (!v.patient_id) throw new Error('Choose a patient first.');
-        if (v.vip && !String(v.vip_note || '').trim()) throw new Error('Add a short note on why this appointment is VIP.');
-        const body = { patient_id: v.patient_id, duration_min: v.duration_min, dentist_id: v.dentist_id || null, reason: v.reason, vip: !!v.vip, vip_note: v.vip ? v.vip_note : '' };
+        const body = { patient_id: v.patient_id, duration_min: v.duration_min, dentist_id: v.dentist_id || null, reason: v.reason };
         let saved = null;
         if (appt && v.status) body.status = v.status;
         if (checkIn) { body.start_at = 'now'; body.status = 'waiting'; } else body.start_at = `${v.date}T${v.time}`;
@@ -1257,8 +1260,6 @@
         if (onSaved) await onSaved();
       },
     });
-    const vipBox = $('.vip-box', form), vipCb = $('[name=vip]', form);
-    vipCb.addEventListener('change', () => { vipBox.classList.toggle('on', vipCb.checked); if (vipCb.checked) $('[name=vip_note]', form).focus(); });
     const del = $('#a-del', form);
     if (del) del.onclick = async () => {
       if (!confirm('Delete this appointment?')) return;
@@ -1351,7 +1352,7 @@
         <div class="avatar">${esc(initials(p))}</div>
         <div class="info"><h1><a href="#/patients/${p.id}" title="Open the patient file">${esc(fullName(p))}</a> <span class="code small">${esc(p.file_no)}</span></h1>
           <div class="meta"><span>${ag !== null ? `${ag} yrs` : 'Age not recorded'}${p.gender ? `, ${esc(p.gender)}` : ''}</span>
-            ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span> ${fmtAppt(a.start_at)}</span>${payerTag(p)}${a.vip ? `<span class="vip-pill big">⭐ VIP${a.vip_note ? ` · ${esc(a.vip_note)}` : ''}</span>` : ''}
+            ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span> ${fmtAppt(a.start_at)}</span>${payerTag(p)}${p.vip ? `<span class="vip-pill big">⭐ VIP${p.vip_note ? ` · ${esc(p.vip_note)}` : ''}</span>` : ''}
             ${can('visits.read') && firstVisit ? '<span class="first-visit" title="No earlier visits or old records in DentoSense">✨ First visit</span>' : ''}
             ${a.reason && !can('visits.read') ? `<span>Reason: <b>${esc(a.reason)}</b></span>` : ''}</div>
           ${p.medications ? `<div class="small" style="margin-top:6px"><b>Medications:</b> ${esc(p.medications)}</div>` : ''}</div>

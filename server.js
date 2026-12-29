@@ -199,7 +199,10 @@ addColumn('visits', 'treatment_plan', 'TEXT');   // planned treatment (may span 
 addColumn('visits', 'patient_notes', 'TEXT');    // other notes about the patient for this visit
 // VIP appointments: flagged when booking, with a short reason the team sees on the card
 addColumn('appointments', 'vip', 'INTEGER NOT NULL DEFAULT 0');
-addColumn('appointments', 'vip_note', 'TEXT');   // clinical examination findings (between complaint and investigations)
+addColumn('appointments', 'vip_note', 'TEXT');
+// VIP is a property of the patient (set at registration / Edit patient), with a short reason
+addColumn('patients', 'vip', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('patients', 'vip_note', 'TEXT');   // clinical examination findings (between complaint and investigations)
 // Red list: a patient who missed an appointment. While red-listed, bookings made by the front desk wait for a dentist's approval.
 addColumn('patients', 'redlisted_at', 'TEXT');
 // how much the insurer covers for this patient (shown to the dentist during the visit)
@@ -672,6 +675,9 @@ function cleanPatient(b) {
   if (p.dob && !isDate(p.dob)) throw new HttpError(400, 'Date of birth is not a valid date.');
   if (p.payer_type && !PAYER_TYPES.includes(p.payer_type)) throw new HttpError(400, 'Choose how the patient will pay.');
   p.insurance_limit_cents = String(b.insurance_limit ?? '').trim() ? parseAmount(b.insurance_limit) : null;   // optional
+  p.vip = b.vip === true || b.vip === 'on' || b.vip === 1 || b.vip === '1' ? 1 : 0;
+  p.vip_note = p.vip ? str(b.vip_note, 200) : null;
+  if (p.vip && !p.vip_note) throw new HttpError(400, 'Add a short note on why this patient is VIP.');
   return p;
 }
 function getPatient(id) {
@@ -694,7 +700,7 @@ route('GET', '/api/patients', 'patients.read', (ctx) => {
   const q = String(ctx.query.q || '').trim().slice(0, 100);
   const limit = Math.min(Math.max(Number(ctx.query.limit) || 100, 1), 500);
   const like = likeTerm(q);
-  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.redlisted_at, p.updated_at,
+  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.redlisted_at, p.vip, p.vip_note, p.updated_at,
                 (SELECT MAX(visit_date) FROM visits v WHERE v.patient_id = p.id) AS last_visit,
                 (SELECT COUNT(*) FROM images i WHERE i.patient_id = p.id) AS image_count
               FROM patients p
@@ -1221,6 +1227,12 @@ route('DELETE', '/api/records/:id', 'records.write', async (ctx) => {
 // ---------------------------------------------------------------------------
 const getSetting = (key, fallback = '') => { const r = get(`SELECT value FROM settings WHERE key = ?`, key); return r ? r.value : fallback; };
 const setSetting = (key, value) => run(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value);
+// once: appointments marked VIP before VIP moved to the patient make that patient VIP (with the latest reason)
+if (!getSetting('vip_moved_to_patients')) {
+  run(`UPDATE patients SET vip = 1, vip_note = COALESCE(vip_note, (SELECT a.vip_note FROM appointments a WHERE a.patient_id = patients.id AND a.vip = 1 ORDER BY a.start_at DESC LIMIT 1))
+       WHERE id IN (SELECT patient_id FROM appointments WHERE vip = 1)`);
+  setSetting('vip_moved_to_patients', nowIso());
+}
 // once, after the upgrade that added payments.dentist_id: payments made outside a visit before then count for
 // the dentist of the patient's latest visit on or before the payment date (or their first visit, if none before)
 if (!getSetting('payments_dentist_filled')) {
@@ -1573,7 +1585,7 @@ function checkStep(user, from, to) {
   if (!can(user, r.perm)) throw new HttpError(403, r.msg);
   if (r.from && !r.from.includes(from) && user.role !== 'admin') throw new HttpError(400, r.fromMsg || r.msg);
 }
-const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.insurance_limit_cents, p.redlisted_at, p.redlist_note, d.full_name AS dentist_name
+const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.insurance_limit_cents, p.redlisted_at, p.redlist_note, p.vip AS patient_vip, p.vip_note AS patient_vip_note, d.full_name AS dentist_name
                      FROM appointments a JOIN patients p ON p.id = a.patient_id LEFT JOIN users d ON d.id = a.dentist_id`;
 
 route('GET', '/api/appointments', 'appointments.read', (ctx) => {
@@ -1658,7 +1670,7 @@ route('POST', '/api/appointments', 'appointments.write', async (ctx) => {
   const id = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, visit_limit_cents, visit_limit_hidden, vip, vip_note, created_by, created_at, updated_at)
                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, start_at, duration, dentistId,
   str(b.reason, 300), status, limit ? limit.cents : null, limit ? limit.hidden : 0, vip, vipNote, ctx.user.id, now, now).lastInsertRowid);
-  const what = (vip ? '⭐ VIP: ' : '') + (status === 'waiting' ? 'checked in' : status === 'requested' ? `asks a dentist to approve a booking (${start_at.replace('T', ' ')}) for red-listed` : `booked ${start_at.replace('T', ' ')} for`);
+  const what = (get(`SELECT vip FROM patients WHERE id = ?`, pid).vip ? '⭐ VIP: ' : '') + (status === 'waiting' ? 'checked in' : status === 'requested' ? `asks a dentist to approve a booking (${start_at.replace('T', ' ')}) for red-listed` : `booked ${start_at.replace('T', ' ')} for`);
   audit(ctx.user, 'appointment.create', 'patient', pid, `${what} ${patientName(pid)}${b.override ? ' (double booking allowed)' : ''}`);
   broadcast(ctx.user, { type: 'appointment', action: 'created', id, patient_id: pid, dentist_id: dentistId, status, summary: `${what} ${patientName(pid)}` });
   return get(`${APPT_SELECT} WHERE a.id = ?`, id);
