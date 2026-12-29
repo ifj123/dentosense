@@ -292,7 +292,7 @@ const ROLES = {
   dentist: ['patients.read', 'patients.write', 'visits.read', 'visits.write', 'notes.read', 'notes.write',
     'images.read', 'images.write', 'images.delete', 'records.read', 'payments.read', 'charges.write',
     'appointments.read', 'appointments.write', 'redlist.manage'],
-  secretary: ['patients.read', 'patients.write', 'payments.read', 'payments.write', 'charges.insurance',   // no photos: front desk handles bills and payments
+  secretary: ['patients.read', 'patients.write', 'payments.read', 'payments.write', 'charges.insurance', 'claims.manage',   // no photos: front desk handles bills, payments and insurance claims
     'appointments.read', 'appointments.write'],
   assistant: ['patients.read', 'visits.read', 'notes.read', 'images.read', 'images.write', 'records.read',
     'appointments.read'],
@@ -1527,7 +1527,7 @@ route('GET', '/api/claims', 'claims.manage', (ctx) => {
     by_insurer: Object.entries(byInsurer).map(([name, cents]) => ({ name, cents })).sort((a, b) => b.cents - a.cents) };
 });
 // Money insurers still owe (claims waiting to be cleared), for the Payments page: a read-only list.
-// Clearing / rejecting stays on the admin's Insurance claims page.
+// Clearing / rejecting is on the Insurance claims page (admin and front desk).
 route('GET', '/api/insurance-due', 'payments.read', () => {
   const rows = all(`${CHARGE_SELECT} WHERE c.billed_to = 'insurance' AND c.claim_status = 'pending' ORDER BY c.charged_on, c.id LIMIT 2000`)
     .map((r) => ({ id: r.id, patient_id: r.patient_id, first_name: r.first_name, last_name: r.last_name, file_no: r.file_no, insurer: r.insurer,

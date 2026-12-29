@@ -1430,7 +1430,7 @@
         const ins = insured(d.patient), showPay = !ins || acc.balance_cents > 0 || d.payments.length > 0;
         if (!d.patient.payer_type) {   // older patients: the payment type decides who enters the cost, so it is chosen first
           html += `<div class="card"><div class="card-head"><h2>Bill &amp; payment</h2><span class="badge waiting">Payment type needed</span></div>
-            <p style="margin:4px 0 10px">How does this patient pay? This decides who enters the cost: <b>insurance</b> → the secretary enters the insurance amount, <b>cash / other</b> → the dentist enters the cost.</p>
+            <p style="margin:4px 0 10px">How does this patient pay? This decides who enters the cost: <b>insurance</b> → the secretary enters the insurance to be billed, <b>cash / other</b> → the dentist enters the cost.</p>
             ${can('patients.write') ? `<form id="v-payer"><div class="pay-options">${Object.entries(PAYER_LABEL).map(([k, l]) => `<label class="chip-radio"><input type="radio" name="payer_type" value="${k}" required><span>${k.startsWith('insurance') ? '🛡' : '💵'} ${l}</span></label>`).join('')}</div>
               <div class="form-grid hidden" id="v-payer-ins" style="margin-top:8px">${fld('insurance_provider', 'Insurance provider', d.patient.insurance_provider, { placeholder: 'e.g. NHIF / SHA, AAR, Jubilee' })}${fld('insurance_limit', 'Insurance limit (amount covered)', '', { placeholder: 'optional' })}</div>
               <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:10px"><span class="form-error"></span><button class="btn primary">Save payment type</button></div></form>`
@@ -1444,21 +1444,21 @@
           ${ins ? `<div class="ins-limit">🛡 Insurance limit for this visit: ${d.appointment.visit_limit_hidden ? '<b>Hidden</b> <span class="muted">(not disclosed)</span>' : d.appointment.visit_limit_cents ? `<b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : '<span class="muted">not entered</span>'}
             ${can('appointments.write') && d.appointment.status !== 'done' ? ` <button type="button" class="link-btn" data-vlimit>${d.appointment.visit_limit_cents || d.appointment.visit_limit_hidden ? 'change' : 'enter'}</button>` : ''}</div>` : ''}
           ${!can('visits.read') ? treatBox() : ''}
-          <div class="sub-h">${ins ? 'Insurance amount' : 'Treatment cost'}</div>
+          <div class="sub-h">${ins ? 'Insurance to be billed' : 'Treatment cost'}</div>
           ${d.charges.map((c) => `<div class="visit-pay"><span class="chg${c.billed_to === 'insurance' ? ' ins' : ''}">🦷 ${costText(c)}
             ${cw ? ` <button type="button" class="link-btn" data-cedit="${c.id}">edit</button>` : ''}</span></div>`).join('')
             || (d.bill && d.bill.status ? `<div class="visit-pay">${billMark(d.bill.status, d.bill.note)}${cw ? ' <button type="button" class="link-btn" data-billclear>undo</button>' : ''}</div>` : '')
-            || (cw ? '' : !started() && canCost(d.patient) ? lockNote(ins ? 'The insurance amount' : 'The treatment cost') : canCost(d.patient) ? closedNote(ins ? 'Insurance amount' : 'Treatment cost') : `<p class="small muted" style="margin:4px 0">${costWho(d.patient).replace(/^t/, 'T')}.</p>`)}
+            || (cw ? '' : !started() && canCost(d.patient) ? lockNote(ins ? 'The insurance to be billed' : 'The treatment cost') : canCost(d.patient) ? closedNote(ins ? 'Insurance to be billed' : 'Treatment cost') : `<p class="small muted" style="margin:4px 0">${costWho(d.patient).replace(/^t/, 'T')}.</p>`)}
           ${cw && d.charges.length && !costOpen ? '<button type="button" class="link-btn" id="v-cost-more">+ Add another cost</button>' : ''}
           ${cw && !d.charges.length && !(d.bill && d.bill.status) ? `<div class="bill-alt"><span class="small muted">Nothing to charge on this visit?</span>
             <button type="button" class="btn sm" data-bill="already_billed" title="The treatment was billed on an earlier visit">🧾 Already billed</button>
             <button type="button" class="btn sm" data-bill="no_bill" title="Nothing is charged for this visit">No bill</button></div>` : ''}
           ${cw && !(d.bill && d.bill.status) ? `<form id="v-charge" class="charge-form${d.charges.length && !costOpen ? ' hidden' : ''}">
             <input name="description" required maxlength="300" placeholder="Treatment, e.g. Root canal 36" value="${d.charges.length ? '' : esc((() => { const t = d.treatment_info || {}; return t.billing ? t.billing.replace(/\s*\n+\s*/g, '; ').slice(0, 300) : d.appointment.reason || ''; })())}">
-            <input name="amount" required inputmode="decimal" placeholder="${ins ? 'Insurance amount' : 'Cost'}${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}" style="max-width:${ins ? 180 : 140}px">
+            <input name="amount" required inputmode="decimal" placeholder="${ins ? 'Insurance to be billed' : 'Cost'}${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}" style="max-width:${ins ? 210 : 140}px">
             ${ins ? `<input type="hidden" name="billed_to" value="insurance"><span class="small muted" style="align-self:center">🛡 To be paid by ${esc(d.patient.insurance_provider || 'insurance')}</span>
               <input name="claim_ref" maxlength="100" placeholder="Claim / approval no. (optional)" style="max-width:220px">` : ''}
-            <button class="btn">Save ${ins ? 'insurance amount' : 'cost'}</button><span class="form-error"></span></form>` : ''}
+            <button class="btn">Save ${ins ? 'insurance to be billed' : 'cost'}</button><span class="form-error"></span></form>` : ''}
           ${showPay ? `<div class="sub-h">Payments${acc.balance_cents > 0 ? ` <span class="small muted">· part payments are fine</span>` : ''}</div>
           ${d.payments.map((y) => `<div class="visit-pay"><span>💳 <b>${fmtMoney(y.amount_cents)}</b> · ${esc(y.method_name)}${y.description ? ` · ${esc(y.description)}` : ''}
             ${y.reference ? `<span class="small muted">· ${esc(y.reference)}</span>` : ''}</span></div>`).join('')}
@@ -1502,7 +1502,7 @@
         try {
           await api('POST', '/api/charges', { ...formData(cf), patient_id: d.patient.id, appointment_id: apptId });
           cf.reset(); costOpen = false;
-          toast(insured(d.patient) ? 'Insurance amount saved.' : 'Treatment cost saved.', 'success'); await refresh(true);
+          toast(insured(d.patient) ? 'Insurance to be billed saved.' : 'Treatment cost saved.', 'success'); await refresh(true);
         } catch (x) { err.textContent = x.message; }
       };
       const cmore = $('#v-cost-more', el);
@@ -1673,7 +1673,7 @@
       if (to === 'done' && can('payments.read') && !d.payments.length) {
         const bal = d.account ? d.account.balance_cents : 0;
         const msg = bal > 0 ? `No payment was recorded today. The patient still owes ${fmtMoney(bal)}.\nFinish anyway?`
-          : !d.charges.length && !(d.bill && d.bill.status) ? (insured(d.patient) ? 'No insurance amount has been entered for this visit. Finish anyway?' : 'No treatment cost or payment has been recorded for this visit. Finish anyway?') : null;
+          : !d.charges.length && !(d.bill && d.bill.status) ? (insured(d.patient) ? 'No insurance to be billed has been entered for this visit. Finish anyway?' : 'No treatment cost or payment has been recorded for this visit. Finish anyway?') : null;
         if (msg && !confirm(msg)) return;
       }
       b.disabled = true;

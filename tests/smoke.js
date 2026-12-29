@@ -450,8 +450,8 @@ async function main() {
     r = await sec('GET', `/api/patients/${insP}`);
     assert.equal(r.data.account.balance_cents, 30000, 'claims are not owed by the patient');
     assert.equal(r.data.account.insurance_pending_cents, 600000);
-    assert.equal((await dent('GET', '/api/claims')).status, 403, 'claims page is admin only');
-    assert.equal((await sec('GET', '/api/claims')).status, 403, 'claims page is admin only');
+    assert.equal((await dent('GET', '/api/claims')).status, 403, 'not the dentist');
+    assert.equal((await sec('GET', '/api/claims')).status, 200, 'the front desk has the claims page too');
     r = await sec('GET', '/api/insurance-due');
     assert.equal(r.status, 200, 'Payments page lists insurance to be claimed'); assert.ok(r.data.claims.some((c) => c.id === claimA)); assert.ok(r.data.total_cents >= 600000);
     assert.equal((await anon('GET', '/api/insurance-due')).status, 401);
