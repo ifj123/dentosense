@@ -194,6 +194,10 @@ function addColumn(table, column, definition) {
 addColumn('visits', 'appointment_id', 'INTEGER REFERENCES appointments(id) ON DELETE SET NULL');
 // investigations done, what the front desk should charge, and medicine given / prescribed
 addColumn('visits', 'investigations', 'TEXT');
+addColumn('visits', 'examination', 'TEXT');
+// VIP appointments: flagged when booking, with a short reason the team sees on the card
+addColumn('appointments', 'vip', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('appointments', 'vip_note', 'TEXT');   // clinical examination findings (between complaint and investigations)
 // Red list: a patient who missed an appointment. While red-listed, bookings made by the front desk wait for a dentist's approval.
 addColumn('patients', 'redlisted_at', 'TEXT');
 // how much the insurer covers for this patient (shown to the dentist during the visit)
@@ -207,6 +211,7 @@ addColumn('payments', 'visit_id', 'INTEGER REFERENCES visits(id) ON DELETE SET N
 addColumn('payments', 'dentist_id', 'INTEGER REFERENCES users(id)');
 // insurance patients: the insurance limit is entered by the front desk on each arrival, for that visit
 addColumn('appointments', 'visit_limit_cents', 'INTEGER');
+addColumn('appointments', 'visit_limit_hidden', 'INTEGER NOT NULL DEFAULT 0');   // the insurer does not disclose the limit
 // a visit with nothing to charge: "already_billed" (charged on an earlier visit) or "no_bill" (free), with an optional note
 addColumn('visits', 'bill_status', 'TEXT');
 addColumn('visits', 'bill_note', 'TEXT');
@@ -701,13 +706,15 @@ route('GET', '/api/patients', 'patients.read', (ctx) => {
 
 route('POST', '/api/patients', 'patients.write', async (ctx) => {
   const b = await ctx.body();
+  const limitHidden = String(b.insurance_limit ?? '').trim().toLowerCase() === 'hidden';   // the insurer does not disclose it
+  if (limitHidden) b.insurance_limit = '';
   const p = cleanPatient(b);
   if (!p.payer_type) throw new HttpError(400, 'Choose how the patient will pay: insurance (treatment or consultation) or cash / other.');
   const now = nowIso();
   let apptId = null;
   const checkInDentist = b.check_in ? checkDentist(b.check_in_dentist_id) : null;
   const checkInAt = localDateTime();
-  if (b.check_in && insuredP(p) && !p.insurance_limit_cents) {
+  if (b.check_in && insuredP(p) && !p.insurance_limit_cents && !limitHidden) {
     throw new HttpError(428, `Enter the insurance limit for this visit (${p.first_name} ${p.last_name}, ${p.insurance_provider || 'insurance'}).`,
       { needs_limit: { name: `${p.first_name} ${p.last_name}`, provider: p.insurance_provider, last_cents: null } });
   }
@@ -720,9 +727,9 @@ route('POST', '/api/patients', 'patients.write', async (ctx) => {
     run(`UPDATE patients SET file_no = ? WHERE id = ?`, `DS-${pad(newId, 5)}`, newId);
     if (b.check_in && can(ctx.user, 'appointments.write')) {
       checkInWarnings(null, checkInDentist, checkInAt, 30, b.override === true);
-      apptId = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, visit_limit_cents, created_by, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?)`, newId, checkInAt, 30, checkInDentist, str(b.check_in_reason, 300) || 'Walk-in',
-      'waiting', insuredP(p) ? p.insurance_limit_cents : null, ctx.user.id, now, now).lastInsertRowid);
+      apptId = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, visit_limit_cents, visit_limit_hidden, created_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)`, newId, checkInAt, 30, checkInDentist, str(b.check_in_reason, 300) || 'Walk-in',
+      'waiting', insuredP(p) ? p.insurance_limit_cents : null, insuredP(p) && limitHidden ? 1 : 0, ctx.user.id, now, now).lastInsertRowid);
     }
     return newId;
   });
@@ -784,7 +791,7 @@ route('DELETE', '/api/patients/:id', 'patients.delete', async (ctx) => {
 function cleanVisit(b) {
   const v = {
     visit_date: required(b.visit_date, 'Visit date', 10),
-    complaint: str(b.complaint, 2000), investigations: str(b.investigations, 5000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
+    complaint: str(b.complaint, 2000), examination: str(b.examination, 5000), investigations: str(b.investigations, 5000), diagnosis: str(b.diagnosis, 5000), treatment: str(b.treatment, 5000),
     billing: str(b.billing, 3000), medicine: str(b.medicine, 3000), teeth: str(b.teeth, 200), notes: str(b.notes, 10000),
     dentist_id: b.dentist_id ? intId(b.dentist_id) : null,
   };
@@ -813,6 +820,18 @@ function assertChairWindow(user, apptId, deskToo = false) {
   if (!VISIT_STARTED.includes(a.status)) throw new HttpError(409, 'The dentist has not called this patient in yet. Visit details can be added once the patient is in the chair.');
   if (a.status === 'in_chair' || (deskToo && a.status === 'payment')) return;
   throw new HttpError(409, 'The patient has left the chair, so this visit can no longer be changed. Ask an administrator if something needs correcting.');
+}
+// Costs of a cash patient's visit: the dentist may add or correct them after the patient has left the chair too
+// (at the desk or once the visit is finished), as the admin can. Insurance amounts and everything else keep the usual window.
+function assertCostWindow(user, apptId, insured) {
+  if (user.role === 'dentist' && !insured && can(user, 'charges.write')) {
+    const a = get(`SELECT * FROM appointments WHERE id = ?`, apptId);
+    if (!a) throw new HttpError(404, 'Appointment not found.');
+    assertOwnAppt(user, a);
+    if (!VISIT_STARTED.includes(a.status)) throw new HttpError(409, 'The dentist has not called this patient in yet. Visit details can be added once the patient is in the chair.');
+    return;
+  }
+  assertChairWindow(user, apptId, insured);
 }
 const isInsured = (pid) => String((get(`SELECT payer_type FROM patients WHERE id = ?`, pid) || {}).payer_type || '').startsWith('insurance');
 const chargeAppt = (c) => c.visit_id ? (get(`SELECT appointment_id FROM visits WHERE id = ?`, c.visit_id) || {}).appointment_id : null;
@@ -856,7 +875,7 @@ route('GET', '/api/patients/:id/timeline', 'patients.read', (ctx) => {
   const pays = seePay ? all(`${PAYMENT_SELECT} WHERE y.patient_id = ? ORDER BY y.id`, pid) : [];
   const chgs = seePay ? all(`${CHARGE_SELECT} WHERE c.patient_id = ? ORDER BY c.id`, pid) : [];
   const imgs = seeImg ? all(`${IMAGE_SELECT} WHERE i.patient_id = ? AND i.visit_id IS NOT NULL ORDER BY i.id`, pid) : [];
-  const NOTE_FIELDS = ['complaint', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'notes'];   // (the old teeth field is no longer shown)
+  const NOTE_FIELDS = ['complaint', 'examination', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'notes'];   // (the old teeth field is no longer shown)
   const visitOut = (v) => {
     const o = { id: v.id, visit_date: v.visit_date, dentist_id: v.dentist_id, dentist_name: v.dentist_name, appointment_id: v.appointment_id,
       payments: pays.filter((y) => y.visit_id === v.id), charges: chgs.filter((c) => c.visit_id === v.id), images: imgs.filter((i) => i.visit_id === v.id),
@@ -912,10 +931,10 @@ route('PUT', '/api/appointments/:id/visit', 'visits.write', async (ctx) => {
   const v0 = ensureVisit(apptId, ctx.user);
   // Fields that were not sent keep their current value
   const merged = {};
-  for (const k of ['visit_date', 'complaint', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
+  for (const k of ['visit_date', 'complaint', 'examination', 'investigations', 'diagnosis', 'treatment', 'billing', 'medicine', 'teeth', 'notes', 'dentist_id']) merged[k] = b[k] !== undefined ? b[k] : v0[k];
   const v = cleanVisit(merged);
-  run(`UPDATE visits SET visit_date = ?, complaint = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
-    v.visit_date, v.complaint, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, examination = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.examination, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), v0.id);
   // allergies and medical conditions are written in the visit notes but kept on the patient, so every red warning stays current
   if (b.allergies !== undefined || b.medical_history !== undefined) {
     const pt = get(`SELECT allergies, medical_history FROM patients WHERE id = ?`, v0.patient_id);
@@ -937,8 +956,8 @@ route('POST', '/api/patients/:id/visits', 'visits.write', async (ctx) => {
   getPatient(pid);
   const v = cleanVisit(await ctx.body());
   const now = nowIso();
-  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, investigations, diagnosis, treatment, billing, medicine, teeth, notes, dentist_id, created_by, created_at, updated_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth,
+  const id = Number(run(`INSERT INTO visits (patient_id, visit_date, complaint, examination, investigations, diagnosis, treatment, billing, medicine, teeth, notes, dentist_id, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, v.visit_date, v.complaint, v.examination, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth,
   v.notes, v.dentist_id, ctx.user.id, now, now).lastInsertRowid);
   audit(ctx.user, 'visit.create', 'patient', pid, `Visit ${v.visit_date} for ${patientName(pid)}`);
   broadcast(ctx.user, { type: 'visit', action: 'created', id, patient_id: pid, summary: `added a visit note for ${patientName(pid)}` });
@@ -950,10 +969,10 @@ route('PUT', '/api/visits/:id', 'visits.write', async (ctx) => {
   const old = get(`SELECT * FROM visits WHERE id = ?`, id);
   if (!old) throw new HttpError(404, 'Visit not found.');
   const body = await ctx.body();
-  for (const k of ['investigations', 'billing', 'medicine', 'teeth']) if (body[k] === undefined) body[k] = old[k];   // not on every form: keep what is stored
+  for (const k of ['examination', 'investigations', 'billing', 'medicine', 'teeth']) if (body[k] === undefined) body[k] = old[k];   // not on every form: keep what is stored
   const v = cleanVisit(body);
-  run(`UPDATE visits SET visit_date = ?, complaint = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
-    v.visit_date, v.complaint, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), id);
+  run(`UPDATE visits SET visit_date = ?, complaint = ?, examination = ?, investigations = ?, diagnosis = ?, treatment = ?, billing = ?, medicine = ?, teeth = ?, notes = ?, dentist_id = ?, updated_at = ? WHERE id = ?`,
+    v.visit_date, v.complaint, v.examination, v.investigations, v.diagnosis, v.treatment, v.billing, v.medicine, v.teeth, v.notes, v.dentist_id, nowIso(), id);
   audit(ctx.user, 'visit.update', 'patient', old.patient_id, `Visit ${v.visit_date} for ${patientName(old.patient_id)}`);
   broadcast(ctx.user, { type: 'visit', action: 'updated', id, patient_id: old.patient_id, summary: `updated a visit note for ${patientName(old.patient_id)}` });
   return get(`${VISIT_SELECT} WHERE v.id = ?`, id);
@@ -1407,7 +1426,7 @@ route('POST', '/api/charges', 'payments.read', async (ctx) => {
   assertCanSetCost(ctx.user, pid);
   const c = cleanCharge(b);
   const charged_on = b.charged_on && isDate(b.charged_on) ? b.charged_on : localDate();
-  if (b.appointment_id) assertChairWindow(ctx.user, intId(b.appointment_id), isInsured(pid));
+  if (b.appointment_id) assertCostWindow(ctx.user, intId(b.appointment_id), isInsured(pid));
   const visitId = b.appointment_id ? ensureVisit(intId(b.appointment_id), ctx.user, pid).id : null;
   if (visitId) run(`UPDATE visits SET bill_status = NULL, bill_note = NULL WHERE id = ?`, visitId);
   // insurance patients: by default the amount is claimed from the insurance company
@@ -1434,10 +1453,11 @@ route('PUT', '/api/appointments/:id/bill', 'payments.read', async (ctx) => {
   const status = b.status || null;
   if (status && !BILL_LABEL[status]) throw new HttpError(400, 'Choose "Already billed" or "No bill".');
   assertCanSetCost(ctx.user, a.patient_id);
-  assertChairWindow(ctx.user, apptId, isInsured(a.patient_id));
+  assertCostWindow(ctx.user, apptId, isInsured(a.patient_id));
   const v = ensureVisit(apptId, ctx.user, a.patient_id);
   if (status && get(`SELECT 1 AS x FROM charges WHERE visit_id = ? LIMIT 1`, v.id)) throw new HttpError(409, 'This visit already has a cost entered. Remove it first if nothing should be charged.');
   const note = status ? str(b.note, 300) : null;
+  if (status && !note) throw new HttpError(400, `Write the reason for "${BILL_LABEL[status]}" (e.g. billed on 12 Dec with the braces plan).`);
   run(`UPDATE visits SET bill_status = ?, bill_note = ?, updated_at = ? WHERE id = ?`, status, note, nowIso(), v.id);
   const summary = status ? `marked the visit of ${patientName(a.patient_id)} as "${BILL_LABEL[status]}"${note ? ` (${note})` : ''}` : `cleared "already billed / no bill" for ${patientName(a.patient_id)}`;
   audit(ctx.user, 'visit.bill', 'patient', a.patient_id, summary);
@@ -1451,7 +1471,7 @@ route('PUT', '/api/charges/:id', 'payments.read', async (ctx) => {
   if (!old) throw new HttpError(404, 'Cost not found.');
   assertCanSetCost(ctx.user, old.patient_id);
   if (old.claim_status === 'cleared' && ctx.user.role !== 'admin') throw new HttpError(400, 'This claim has been paid by the insurer and can no longer be changed.');
-  if (chargeAppt(old)) assertChairWindow(ctx.user, chargeAppt(old), isInsured(old.patient_id));
+  if (chargeAppt(old)) assertCostWindow(ctx.user, chargeAppt(old), isInsured(old.patient_id));
   const c = cleanCharge(await ctx.body());
   run(`UPDATE charges SET amount_cents = ?, description = ?, claim_ref = COALESCE(?, claim_ref), updated_at = ? WHERE id = ?`, c.amount_cents, c.description, c.claim_ref, nowIso(), id);
   audit(ctx.user, 'charge.update', 'patient', old.patient_id, `Cost #${id} (${patientName(old.patient_id)}): ${fmtCents(old.amount_cents)} → ${fmtCents(c.amount_cents)}, ${c.description}`);
@@ -1464,7 +1484,7 @@ route('DELETE', '/api/charges/:id', 'payments.read', (ctx) => {
   const old = get(`SELECT * FROM charges WHERE id = ?`, id);
   if (!old) throw new HttpError(404, 'Cost not found.');
   assertCanSetCost(ctx.user, old.patient_id);
-  if (chargeAppt(old)) assertChairWindow(ctx.user, chargeAppt(old), isInsured(old.patient_id));
+  if (chargeAppt(old)) assertCostWindow(ctx.user, chargeAppt(old), isInsured(old.patient_id));
   run(`DELETE FROM charges WHERE id = ?`, id);
   audit(ctx.user, 'charge.delete', 'patient', old.patient_id, `Deleted cost ${fmtCents(old.amount_cents)} for ${old.description} (${patientName(old.patient_id)})`);
   broadcast(ctx.user, { type: 'charge', action: 'deleted', id, patient_id: old.patient_id, summary: `removed a treatment cost for ${patientName(old.patient_id)}` });
@@ -1595,9 +1615,10 @@ function arrivalLimit(b, pid) {
       needs_limit: { patient_id: p.id, name: `${p.first_name} ${p.last_name}`, provider: p.insurance_provider, last_cents: p.insurance_limit_cents },
     });
   }
+  if (String(b.insurance_limit).trim().toLowerCase() === 'hidden') return { cents: null, hidden: 1 };
   const cents = parseAmount(b.insurance_limit);
   run(`UPDATE patients SET insurance_limit_cents = ? WHERE id = ?`, cents, pid);   // the latest limit, offered next time
-  return cents;
+  return { cents, hidden: 0 };
 }
 // Check-in: everything the front desk should know before a walk-in is added. Throws 409 unless override.
 function checkInWarnings(pid, dentistId, start_at, duration, override) {
@@ -1629,11 +1650,13 @@ route('POST', '/api/appointments', 'appointments.write', async (ctx) => {
   if (status === 'waiting') checkInWarnings(pid, dentistId, start_at, duration, b.override === true);
   else if (ACTIVE_STATUSES.includes(status)) assertNoBookingClash(dentistId, start_at, duration);
   const limit = status === 'waiting' ? arrivalLimit(b, pid) : null;
+  const vip = b.vip === true || b.vip === 'on' || b.vip === 1 ? 1 : 0;
+  const vipNote = vip ? str(b.vip_note, 200) : null;
   const now = nowIso();
-  const id = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, visit_limit_cents, created_by, created_at, updated_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?)`, pid, start_at, duration, dentistId,
-  str(b.reason, 300), status, limit, ctx.user.id, now, now).lastInsertRowid);
-  const what = status === 'waiting' ? 'checked in' : status === 'requested' ? `asks a dentist to approve a booking (${start_at.replace('T', ' ')}) for red-listed` : `booked ${start_at.replace('T', ' ')} for`;
+  const id = Number(run(`INSERT INTO appointments (patient_id, start_at, duration_min, dentist_id, reason, status, visit_limit_cents, visit_limit_hidden, vip, vip_note, created_by, created_at, updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, pid, start_at, duration, dentistId,
+  str(b.reason, 300), status, limit ? limit.cents : null, limit ? limit.hidden : 0, vip, vipNote, ctx.user.id, now, now).lastInsertRowid);
+  const what = (vip ? '⭐ VIP: ' : '') + (status === 'waiting' ? 'checked in' : status === 'requested' ? `asks a dentist to approve a booking (${start_at.replace('T', ' ')}) for red-listed` : `booked ${start_at.replace('T', ' ')} for`);
   audit(ctx.user, 'appointment.create', 'patient', pid, `${what} ${patientName(pid)}${b.override ? ' (double booking allowed)' : ''}`);
   broadcast(ctx.user, { type: 'appointment', action: 'created', id, patient_id: pid, dentist_id: dentistId, status, summary: `${what} ${patientName(pid)}` });
   return get(`${APPT_SELECT} WHERE a.id = ?`, id);
@@ -1674,15 +1697,18 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
     || (ACTIVE_STATUSES.includes(status) && !ACTIVE_STATUSES.includes(a.status));
   if (moved && ACTIVE_STATUSES.includes(status)) assertNoBookingClash(dentist, start_at, duration, id);
   const arriving = status === 'waiting' && !['waiting', 'in_chair', 'payment', 'done'].includes(a.status);
-  const limit = arriving || (b.insurance_limit !== undefined && isInsured(a.patient_id))
-    ? arrivalLimit(b, a.patient_id) : a.visit_limit_cents;
-  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, visit_limit_cents = ?, updated_at = ? WHERE id = ?`,
-    status, start_at, duration, dentist, reason, limit, nowIso(), id);
+  const lim = arriving || (b.insurance_limit !== undefined && isInsured(a.patient_id)) ? arrivalLimit(b, a.patient_id) : null;
+  const limit = lim ? lim.cents : a.visit_limit_cents, limitHidden = lim ? lim.hidden : a.visit_limit_hidden;
+  const vip = b.vip !== undefined ? (b.vip === true || b.vip === 'on' || b.vip === 1 ? 1 : 0) : a.vip;
+  const vipNote = !vip ? null : b.vip_note !== undefined ? str(b.vip_note, 200) : a.vip_note;
+  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, visit_limit_cents = ?, visit_limit_hidden = ?, vip = ?, vip_note = ?, updated_at = ? WHERE id = ?`,
+    status, start_at, duration, dentist, reason, limit, limitHidden, vip, vipNote, nowIso(), id);
   // missed -> red-listed; attending (called into the chair) takes them off the list again
   if (status === 'no_show' && a.status !== 'no_show') run(`UPDATE patients SET redlisted_at = ?, redlist_note = ? WHERE id = ?`, nowIso(), `Missed the appointment of ${niceDateTime(a.start_at)}`, a.patient_id);
-  if (status === 'in_chair' && a.status !== 'in_chair') run(`UPDATE patients SET redlisted_at = NULL, redlist_note = NULL WHERE id = ?`, a.patient_id);
+  // attending (called into the chair) or a dentist approving their booking takes them off the red list
+  if ((status === 'in_chair' && a.status !== 'in_chair') || (a.status === 'requested' && status === 'scheduled')) run(`UPDATE patients SET redlisted_at = NULL, redlist_note = NULL WHERE id = ?`, a.patient_id);
   const label = { requested: 'waiting for approval', scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'missed the appointment, now red-listed' };
-  if (a.status === 'requested' && status === 'scheduled') label.scheduled = 'approved the booking';
+  if (a.status === 'requested' && status === 'scheduled') label.scheduled = 'approved the booking (off the red list)';
   if (a.status === 'requested' && status === 'cancelled') label.cancelled = 'declined the booking';
   const summary = status !== a.status ? `${label[status]}: ${patientName(a.patient_id)}` : `changed an appointment for ${patientName(a.patient_id)}`;
   audit(ctx.user, 'appointment.update', 'patient', a.patient_id, summary);
