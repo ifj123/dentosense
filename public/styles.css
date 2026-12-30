@@ -152,7 +152,7 @@ table.table { width: 100%; border-collapse: separate; border-spacing: 0; }
 .stat .l { color: var(--muted); font-size: .84rem; }
 
 /* queue board */
-.board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.board { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
 .lane { background: #e9eef1; border-radius: var(--radius); padding: 12px; min-height: 180px; }
 .lane h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .6px; color: var(--ink-2); margin: 2px 4px 12px; display: flex; align-items: center; gap: 8px; }
 .lane-dot { width: 8px; height: 8px; border-radius: 50%; background: #8a9bab; }
@@ -568,3 +568,23 @@ a.qcard.vip:hover { box-shadow: 0 6px 18px rgba(201,151,28,.28); }
 
 .limit-hidden { display: flex; align-items: center; gap: 6px; margin-top: 10px; cursor: pointer; font-size: .9rem; }
 .limit-hidden input { width: auto; margin: 0; }
+
+/* patient title / label (Staff, Pastor, …): any patient, VIP or not */
+.title-pill { display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px; border-radius: 999px; font-size: .72rem; font-weight: 600;
+  color: #3730a3; background: #eef2ff; border: 1px solid #c7d2fe; vertical-align: middle; white-space: nowrap; }
+.title-pill.big { font-size: .8rem; padding: 2px 10px; }
+.title-box { display: grid; gap: 4px; max-width: 460px; }
+
+/* insurance approval step: the lane, the badge and the outcome note */
+.lane-approval .lane-dot { background: #0891b2; }
+.lane-approval .qcard { border-left-color: #0891b2; }
+.badge.approval { background: #e0f7fa; color: #0e7490; padding-left: 8px; }
+.badge.approval::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.appr-note { font-size: .8rem; border-radius: 8px; padding: 5px 8px; margin: 4px 0; border: 1px solid; }
+.appr-note.big { font-size: .88rem; padding: 8px 12px; margin: 10px 0 0; }
+.appr-note.pending { background: #ecfeff; border-color: #a5f3fc; color: #155e75; }
+.appr-note.approved { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+.appr-note.denied { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.appr-note.later { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+.appr-req { font-weight: 400; opacity: .85; margin-top: 2px; }
+.qcard .acts .btn { white-space: normal; text-align: center; line-height: 1.25; }

@@ -358,6 +358,19 @@ async function main() {
       const ip = (await sec('POST', '/api/patients', { payer_type: 'insurance_treatment', first_name: 'Nob', last_name: 'Ill', insurance_provider: 'SHA', check_in: true, insurance_limit: '1000' })).data;
       const ia = ip.checked_in_appointment_id;
       await dent('PUT', `/api/appointments/${ia}`, { status: 'in_chair' });
+      // insurance approval: the dentist sends the patient to the desk, the desk sends them back with the outcome
+      assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'approval' })).status, 400, 'say what needs approval');
+      r = await dent('PUT', `/api/appointments/${ia}`, { status: 'approval', approval_request: 'RCT 36 + crown' });
+      assert.equal(r.status, 200); assert.equal(r.data.status, 'approval'); assert.equal(r.data.approval_status, 'pending');
+      assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'waiting', approval_status: 'approved' })).status, 403, 'the desk sends them back, not the dentist');
+      assert.equal((await sec('PUT', `/api/appointments/${ia}`, { status: 'done' })).status, 400, 'no ending the visit from approval');
+      assert.equal((await sec('PUT', `/api/appointments/${ia}`, { status: 'waiting' })).status, 400, 'outcome required');
+      assert.equal((await sec('PUT', `/api/appointments/${ia}`, { status: 'waiting', approval_status: 'denied' })).status, 400, 'a denial needs a reason');
+      r = await sec('PUT', `/api/appointments/${ia}`, { status: 'waiting', approval_status: 'approved', approval_reply: 'APP-77' });
+      assert.equal(r.status, 200, 'desk sends the patient back'); assert.equal(r.data.status, 'waiting');
+      assert.equal(r.data.approval_status, 'approved'); assert.equal(r.data.approval_reply, 'APP-77'); assert.equal(r.data.approval_request, 'RCT 36 + crown');
+      assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'in_chair' })).data.status, 'in_chair', 'dentist calls them in again');
+      assert.equal((await dent('PUT', `/api/appointments/${ap}`, { status: 'approval', approval_request: 'x' })).status, 400, 'cash patients are not sent for approval');
       assert.equal((await dent('PUT', `/api/appointments/${ia}/bill`, { status: 'no_bill', note: 'x' })).status, 403, 'insurance: the front desk decides');
       assert.equal((await sec('PUT', `/api/appointments/${ia}/bill`, { status: 'no_bill' })).status, 400, 'a reason is required');
       assert.equal((await sec('PUT', `/api/appointments/${ia}/bill`, { status: 'no_bill', note: 'Review visit' })).data.status, 'no_bill');
@@ -506,6 +519,12 @@ async function main() {
       assert.ok((await sec('GET', '/api/patients?q=Aipee')).data[0].vip, 'patient list shows VIP');
       const vu = (await sec('PUT', `/api/patients/${vp.id}`, { payer_type: 'cash', first_name: 'Vee', last_name: 'Aipee', vip: false, vip_note: 'x' })).data;
       assert.equal(vu.vip, 0); assert.equal(vu.vip_note, null, 'not VIP any more: no reason kept');
+      // a title / label for any patient, VIP or not
+      const tu = (await sec('PUT', `/api/patients/${vp.id}`, { payer_type: 'cash', first_name: 'Vee', last_name: 'Aipee', title: 'Pastor' })).data;
+      assert.equal(tu.title, 'Pastor'); assert.equal(tu.vip, 0, 'a title without VIP');
+      assert.equal((await sec('GET', `/api/appointments?patient_id=${vp.id}`)).data[0].patient_title, 'Pastor', 'bookings carry the title');
+      assert.equal((await sec('GET', '/api/patients?q=Aipee')).data[0].title, 'Pastor', 'patient list shows the title');
+      assert.equal((await sec('PUT', `/api/patients/${vp.id}`, { payer_type: 'cash', first_name: 'Vee', last_name: 'Aipee' })).data.title, null, 'cleared when left empty');
       assert.equal((await admin('DELETE', `/api/patients/${vp.id}`)).status, 200);
     }
     // Red list: a missed appointment red-lists the patient; front-desk bookings then wait for a dentist's approval

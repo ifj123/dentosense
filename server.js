@@ -202,7 +202,14 @@ addColumn('appointments', 'vip', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('appointments', 'vip_note', 'TEXT');
 // VIP is a property of the patient (set at registration / Edit patient), with a short reason
 addColumn('patients', 'vip', 'INTEGER NOT NULL DEFAULT 0');
-addColumn('patients', 'vip_note', 'TEXT');   // clinical examination findings (between complaint and investigations)
+addColumn('patients', 'vip_note', 'TEXT');
+// a short title / label for the patient (e.g. Staff, Pastor, Board member), shown beside their name like VIP
+addColumn('patients', 'title', 'TEXT');
+// insurance approval during a visit: the dentist sends an insurance patient to the front desk for the insurer's approval,
+// the desk sends them back with the outcome (approved / denied / to be done another day)
+addColumn('appointments', 'approval_status', 'TEXT');    // pending | approved | denied | later
+addColumn('appointments', 'approval_request', 'TEXT');   // what the dentist needs approved
+addColumn('appointments', 'approval_reply', 'TEXT');     // the front desk's note (approval no., reason denied, when)   // clinical examination findings (between complaint and investigations)
 // Red list: a patient who missed an appointment. While red-listed, bookings made by the front desk wait for a dentist's approval.
 addColumn('patients', 'redlisted_at', 'TEXT');
 // how much the insurer covers for this patient (shown to the dentist during the visit)
@@ -665,7 +672,7 @@ const PAYER_TYPES = ['insurance_treatment', 'insurance_consultation', 'cash'];
 const PATIENT_FIELDS = {
   first_name: 100, last_name: 100, gender: 20, dob: 10, phone: 40, alt_phone: 40, email: 200, address: 500,
   occupation: 100, national_id: 60, emergency_name: 100, emergency_phone: 40, insurance_provider: 100,
-  insurance_number: 100, payer_type: 30, allergies: 2000, medical_history: 5000, medications: 2000, referred_by: 200, notes: 10000,
+  insurance_number: 100, payer_type: 30, title: 40, allergies: 2000, medical_history: 5000, medications: 2000, referred_by: 200, notes: 10000,
 };
 function cleanPatient(b) {
   const p = {};
@@ -700,7 +707,7 @@ route('GET', '/api/patients', 'patients.read', (ctx) => {
   const q = String(ctx.query.q || '').trim().slice(0, 100);
   const limit = Math.min(Math.max(Number(ctx.query.limit) || 100, 1), 500);
   const like = likeTerm(q);
-  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.redlisted_at, p.vip, p.vip_note, p.updated_at,
+  return all(`SELECT p.id, p.file_no, p.first_name, p.last_name, p.gender, p.dob, p.phone, p.allergies, p.medical_history, p.redlisted_at, p.vip, p.vip_note, p.title, p.updated_at,
                 (SELECT MAX(visit_date) FROM visits v WHERE v.patient_id = p.id) AS last_visit,
                 (SELECT COUNT(*) FROM images i WHERE i.patient_id = p.id) AS image_count
               FROM patients p
@@ -817,7 +824,7 @@ function assertOwnAppt(user, a) {
   const d = get(`SELECT full_name FROM users WHERE id = ?`, a.dentist_id);
   throw new HttpError(403, `This appointment is for ${d ? d.full_name : 'another dentist'}. Only they can open it.`);
 }
-const VISIT_STARTED = ['in_chair', 'payment', 'done'];
+const VISIT_STARTED = ['in_chair', 'approval', 'payment', 'done'];
 // The dentist's part of a visit (notes, photos, cash costs) is written while the patient is in the chair; the front desk's
 // insurance amount may still be entered once the patient is back at the desk. The admin can correct a visit at any stage.
 function assertChairWindow(user, apptId, deskToo = false) {
@@ -826,7 +833,7 @@ function assertChairWindow(user, apptId, deskToo = false) {
   if (!a) throw new HttpError(404, 'Appointment not found.');
   assertOwnAppt(user, a);   // another dentist's patient: refused as before
   if (!VISIT_STARTED.includes(a.status)) throw new HttpError(409, 'The dentist has not called this patient in yet. Visit details can be added once the patient is in the chair.');
-  if (a.status === 'in_chair' || (deskToo && a.status === 'payment')) return;
+  if (a.status === 'in_chair' || (deskToo && ['approval', 'payment'].includes(a.status))) return;
   throw new HttpError(409, 'The patient has left the chair, so this visit can no longer be changed. Ask an administrator if something needs correcting.');
 }
 // Costs of a cash patient's visit: the dentist may add or correct them after the patient has left the chair too
@@ -1567,12 +1574,14 @@ route('POST', '/api/claims/:id/reject', 'claims.manage', async (ctx) => {
 // ---------------------------------------------------------------------------
 // API: appointments & today's queue
 // ---------------------------------------------------------------------------
-const APPT_STATUSES = ['requested', 'scheduled', 'waiting', 'in_chair', 'payment', 'done', 'cancelled', 'no_show'];   // requested: waiting for a dentist's approval (red-listed patient)
+const APPT_STATUSES = ['requested', 'scheduled', 'waiting', 'in_chair', 'approval', 'payment', 'done', 'cancelled', 'no_show'];   // approval: with the front desk for the insurer's approval   // requested: waiting for a dentist's approval (red-listed patient)
 // The visit flow and who moves it on: front desk marks arrival -> ONLY a dentist calls the patient in ->
 // the dentist returns them to the front desk ("payment") -> the front desk takes payment and ends the visit.
 const STEP_RULES = {
   in_chair: { perm: 'visits.write', msg: 'Only a dentist can call a patient in.' },
   payment: { perm: 'visits.write', msg: 'Only the dentist returns the patient to the front desk.', from: ['in_chair', 'payment'] },
+  approval: { perm: 'visits.write', msg: 'Only the dentist sends the patient for insurance approval.', from: ['in_chair', 'approval'],
+    fromMsg: 'Only a patient in the chair can be sent for insurance approval.' },
   no_show: { perm: 'appointments.write', msg: 'You cannot mark appointments as missed.', from: ['scheduled', 'waiting', 'no_show'],
     fromMsg: 'Only a booked or waiting appointment can be marked as missed.' },
   done: { perm: 'payments.write', msg: 'The front desk ends the visit after the payment.', from: ['payment', 'done'],
@@ -1585,7 +1594,7 @@ function checkStep(user, from, to) {
   if (!can(user, r.perm)) throw new HttpError(403, r.msg);
   if (r.from && !r.from.includes(from) && user.role !== 'admin') throw new HttpError(400, r.fromMsg || r.msg);
 }
-const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.insurance_limit_cents, p.redlisted_at, p.redlist_note, p.vip AS patient_vip, p.vip_note AS patient_vip_note, d.full_name AS dentist_name
+const APPT_SELECT = `SELECT a.*, p.first_name, p.last_name, p.file_no, p.phone, p.allergies, p.medical_history, p.payer_type, p.insurance_provider, p.insurance_limit_cents, p.redlisted_at, p.redlist_note, p.vip AS patient_vip, p.vip_note AS patient_vip_note, p.title AS patient_title, d.full_name AS dentist_name
                      FROM appointments a JOIN patients p ON p.id = a.patient_id LEFT JOIN users d ON d.id = a.dentist_id`;
 
 route('GET', '/api/appointments', 'appointments.read', (ctx) => {
@@ -1699,6 +1708,26 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
     if (!pt.payer_type) throw new HttpError(409, 'First set how this patient pays (insurance or cash / other).');
     if (!String(pt.payer_type || '').startsWith('insurance') && !costed) throw new HttpError(409, 'Enter the treatment cost first (or mark the visit "Already billed" or "No bill"). A cash patient can only go to the front desk once the dentist has entered what they need to pay.');
   }
+  // insurance approval: the dentist sends an insurance patient with what needs approving; only the front desk sends them back, with the outcome
+  const APPROVAL_LABEL = { approved: 'approved', denied: 'denied', later: 'to be done another day' };
+  let appr = { status: a.approval_status, request: a.approval_request, reply: a.approval_reply };
+  if (status === 'approval' && a.status !== 'approval') {
+    if (!isInsured(a.patient_id)) throw new HttpError(400, 'Only insurance patients are sent for insurance approval.');
+    const request = str(b.approval_request, 500);
+    if (!request) throw new HttpError(400, 'Write what needs the insurer\'s approval (e.g. Root canal 36 + crown).');
+    appr = { status: 'pending', request, reply: null };
+  }
+  if (a.status === 'approval' && status !== 'approval' && ctx.user.role !== 'admin') {
+    if (status === 'waiting') {
+      if (!can(ctx.user, 'payments.write')) throw new HttpError(403, 'The front desk sends the patient back with the approval outcome.');
+    } else if (status !== 'in_chair') throw new HttpError(400, 'The front desk first sends the patient back to the dentist with the approval outcome.');
+  }
+  if (a.status === 'approval' && status === 'waiting') {
+    if (!APPROVAL_LABEL[b.approval_status]) throw new HttpError(400, 'Choose the outcome: approved, denied or to be done another day.');
+    appr = { status: b.approval_status, request: a.approval_request, reply: str(b.approval_reply, 300) };
+    if (appr.status === 'denied' && !appr.reply) throw new HttpError(400, 'Write why the insurer denied the approval.');
+  }
+  if (a.status === 'approval' && status === 'in_chair' && appr.status === 'pending') appr.status = null;   // the dentist took the patient back before an answer
   // a dentist who calls in a patient meant for "any dentist" takes them on
   const takeOn = status === 'in_chair' && a.status !== 'in_chair' && !a.dentist_id && ctx.user.role === 'dentist' && b.dentist_id === undefined;
   const start_at = b.start_at !== undefined ? required(b.start_at, 'Date and time', 16) : a.start_at;
@@ -1709,21 +1738,22 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   // moving it (time, length, dentist) or bringing a cancelled one back must not double-book the dentist
   const moved = start_at !== a.start_at || duration !== a.duration_min || (dentist !== a.dentist_id && !takeOn)
     || (ACTIVE_STATUSES.includes(status) && !ACTIVE_STATUSES.includes(a.status));
-  if (moved && ACTIVE_STATUSES.includes(status)) assertNoBookingClash(dentist, start_at, duration, id);
-  const arriving = status === 'waiting' && !['waiting', 'in_chair', 'payment', 'done'].includes(a.status);
+  if (moved && ACTIVE_STATUSES.includes(status) && a.status !== 'approval') assertNoBookingClash(dentist, start_at, duration, id);   // back from approval: same visit, not a new booking
+  const arriving = status === 'waiting' && !['waiting', 'in_chair', 'approval', 'payment', 'done'].includes(a.status);
   const lim = arriving || (b.insurance_limit !== undefined && isInsured(a.patient_id)) ? arrivalLimit(b, a.patient_id) : null;
   const limit = lim ? lim.cents : a.visit_limit_cents, limitHidden = lim ? lim.hidden : a.visit_limit_hidden;
   const vip = b.vip !== undefined ? (b.vip === true || b.vip === 'on' || b.vip === 1 ? 1 : 0) : a.vip;
   const vipNote = !vip ? null : b.vip_note !== undefined ? str(b.vip_note, 200) : a.vip_note;
-  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, visit_limit_cents = ?, visit_limit_hidden = ?, vip = ?, vip_note = ?, updated_at = ? WHERE id = ?`,
-    status, start_at, duration, dentist, reason, limit, limitHidden, vip, vipNote, nowIso(), id);
+  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, visit_limit_cents = ?, visit_limit_hidden = ?, vip = ?, vip_note = ?, approval_status = ?, approval_request = ?, approval_reply = ?, updated_at = ? WHERE id = ?`,
+    status, start_at, duration, dentist, reason, limit, limitHidden, vip, vipNote, appr.status, appr.request, appr.reply, nowIso(), id);
   // missed -> red-listed; attending (called into the chair) takes them off the list again
   if (status === 'no_show' && a.status !== 'no_show') run(`UPDATE patients SET redlisted_at = ?, redlist_note = ? WHERE id = ?`, nowIso(), `Missed the appointment of ${niceDateTime(a.start_at)}`, a.patient_id);
   // attending (called into the chair) or a dentist approving their booking takes them off the red list
   if ((status === 'in_chair' && a.status !== 'in_chair') || (a.status === 'requested' && status === 'scheduled')) run(`UPDATE patients SET redlisted_at = NULL, redlist_note = NULL WHERE id = ?`, a.patient_id);
-  const label = { requested: 'waiting for approval', scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'missed the appointment, now red-listed' };
+  const label = { requested: 'waiting for approval', scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', approval: `sent for insurance approval (${appr.request})`, payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'missed the appointment, now red-listed' };
   if (a.status === 'requested' && status === 'scheduled') label.scheduled = 'approved the booking (off the red list)';
   if (a.status === 'requested' && status === 'cancelled') label.cancelled = 'declined the booking';
+  if (a.status === 'approval' && status === 'waiting') label.waiting = `insurance approval ${APPROVAL_LABEL[appr.status]}${appr.reply ? ` (${appr.reply})` : ''}, back to the dentist`;
   const summary = status !== a.status ? `${label[status]}: ${patientName(a.patient_id)}` : `changed an appointment for ${patientName(a.patient_id)}`;
   audit(ctx.user, 'appointment.update', 'patient', a.patient_id, summary);
   broadcast(ctx.user, { type: 'appointment', action: 'updated', id, patient_id: a.patient_id, dentist_id: dentist, status, summary });

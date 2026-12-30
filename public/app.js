@@ -25,7 +25,7 @@
     secretary: "Register/edit patients, appointments & check-in, record amounts paid, set treatment costs for insurance patients. No photos, clinical notes, doctor's notes or old records.",
     assistant: "View patients, visit notes, doctor's notes and old records, upload images, view appointments.",
   };
-  const STATUS_LABEL = { requested: 'Awaiting approval', scheduled: 'Scheduled', waiting: 'Waiting', in_chair: 'In chair', payment: 'Payment', done: 'Done', cancelled: 'Cancelled', no_show: 'Missed' };
+  const STATUS_LABEL = { requested: 'Awaiting approval', scheduled: 'Scheduled', waiting: 'Waiting', in_chair: 'In chair', approval: 'Insurance approval', payment: 'Payment', done: 'Done', cancelled: 'Cancelled', no_show: 'Missed' };
   const IMAGE_CATEGORIES = ['Intraoral photo', 'Extraoral photo', 'X-ray (periapical)', 'X-ray (bitewing)', 'OPG / Panoramic', 'CBCT', 'Document / Form', 'Other'];
   const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff', 'application/pdf'];
 
@@ -140,7 +140,7 @@
   }
 
   function closeModal() { $('#modal-root').innerHTML = ''; }
-  function openModal({ title, body, submitLabel = 'Save', onSubmit, wide = false }) {
+  function openModal({ title, body, submitLabel = 'Save', onSubmit, wide = false, onClose = null }) {
     const root = $('#modal-root');
     root.innerHTML = `<div class="modal-backdrop"><form class="modal${wide ? ' wide' : ''}">
       <header><h2>${esc(title)}</h2><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
@@ -148,7 +148,7 @@
       <footer><span class="form-error"></span><button type="button" class="btn ghost" data-close>Cancel</button>
       <button class="btn primary" type="submit">${esc(submitLabel)}</button></footer></form></div>`;
     const form = $('form', root);
-    $$('[data-close]', root).forEach((b) => { b.onclick = closeModal; });
+    $$('[data-close]', root).forEach((b) => { b.onclick = () => { closeModal(); if (onClose) onClose(); }; });
     form.onsubmit = async (e) => {
       e.preventDefault();
       const btn = $('button[type=submit]', form); const err = $('.form-error', form);
@@ -228,6 +228,17 @@
   // VIP appointments: a gold pill (reason on hover) and the reason line used on cards
   const vipOf = (x) => !x ? { on: 0 } : 'patient_vip' in x ? { on: x.patient_vip, note: x.patient_vip_note } : { on: x.vip, note: x.vip_note };
   const vipTag = (x) => vipOf(x).on ? `<span class="vip-pill" title="${esc(vipOf(x).note || 'VIP')}">⭐ VIP</span>` : '';
+  // the patient's title / label (Staff, Pastor, …): on queue entries it comes as patient_title
+  const titleOf = (x) => !x ? '' : 'patient_title' in x ? x.patient_title || '' : x.title || '';
+  const titleTag = (x, big) => titleOf(x) ? `<span class="title-pill${big ? ' big' : ''}">🏷 ${esc(titleOf(x))}</span>` : '';
+  // insurance approval during a visit: what the dentist asked for and what the front desk answered
+  const APPROVAL_OUT = { pending: ['⏳', 'Waiting for the insurer'], approved: ['✓', 'Approved'], denied: ['✕', 'Denied'], later: ['📅', 'Approval to be done another day'] };
+  const apprNote = (a, big) => {
+    if (!a || !a.approval_status || !APPROVAL_OUT[a.approval_status]) return '';
+    const [ic, lbl] = APPROVAL_OUT[a.approval_status];
+    return `<div class="appr-note ${a.approval_status}${big ? ' big' : ''}"><b>🛡 ${ic} ${lbl}</b>${a.approval_reply ? `: ${esc(a.approval_reply)}` : ''}
+      ${a.approval_request ? `<div class="appr-req">For: ${esc(a.approval_request)}</div>` : ''}</div>`;
+  };
   const vipNote = (x) => vipOf(x).on && vipOf(x).note ? `<div class="vip-note">“${esc(vipOf(x).note)}”</div>` : '';
   const payerTag = (p) => p.payer_type && PAYER_LABEL[p.payer_type]
     ? `<span class="payer payer-${p.payer_type.startsWith('insurance') ? 'ins' : 'cash'}">${p.payer_type.startsWith('insurance') ? '🛡' : '💵'} ${PAYER_LABEL[p.payer_type]}${p.payer_type.startsWith('insurance') && p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''}${p.payer_type.startsWith('insurance') && p.insurance_limit_cents ? ` · limit ${fmtMoney(p.insurance_limit_cents)}` : ''}</span>`
@@ -315,10 +326,11 @@
     const mine = ev.by_id === state.user?.id;
     const dentist = state.user?.role === 'dentist';
     const forOtherDentist = dentist && ev.type === 'appointment' && ev.dentist_id && ev.dentist_id !== state.user.id;
-    const nowWaiting = ev.type === 'appointment' && ev.status === 'waiting' && (ev.action === 'created' || /arrived/.test(ev.summary || ''));
+    const nowWaiting = ev.type === 'appointment' && ev.status === 'waiting' && (ev.action === 'created' || /arrived|insurance approval/.test(ev.summary || ''));
     if (!mine && !forOtherDentist) {
       if (dentist && nowWaiting) toast(`🔔 ${ev.dentist_id ? 'Your patient' : 'For any dentist'}: ${ev.summary}`, 'alert');
       else if (ev.type === 'appointment' && ev.status === 'requested' && ev.action === 'created' && can('redlist.manage')) toast(`🔔 Approval needed: ${ev.by} ${ev.summary}. See Today.`, 'alert');
+      else if (ev.type === 'appointment' && ev.status === 'approval' && can('payments.write')) toast(`🔔 🛡 ${ev.by}: ${ev.summary}`, 'alert');
       else if (ev.type === 'appointment' && ev.status === 'payment' && can('payments.write') && /ready for payment/.test(ev.summary || '')) toast(`🔔 ${ev.by}: ${ev.summary}`, 'alert');
       else if (ev.summary) toast(`${ev.by}: ${ev.summary}`);
     }
@@ -522,11 +534,11 @@
           <span class="nowrap">${approveBtns(a)}</span></div>`).join('')}</div>` : '';
       let appts = await api('GET', `/api/appointments?date=${today()}`);
       if (state.user.role === 'dentist') appts = appts.filter((a) => !a.dentist_id || a.dentist_id === state.user.id);
-      const lanes = [['scheduled', 'Booked'], ['waiting', 'Waiting'], ['in_chair', 'In the chair'], ['payment', 'Payment'], ['done', 'Finished']];
+      const lanes = [['scheduled', 'Booked'], ['waiting', 'Waiting'], ['in_chair', 'In the chair'], ['approval', 'Approval'], ['payment', 'Payment'], ['done', 'Finished']];
       // [next status, button, who may press it]; the payment step opens the visit so the payment is entered first
       const next = { scheduled: ['waiting', 'Arrived', 'appointments.write'], waiting: ['in_chair', 'Call in', 'visits.write'],
-        in_chair: ['payment', '↩ Return to secretary', 'visits.write'], payment: ['open', 'Take payment & end visit', 'payments.write'] };
-      const waitNote = { waiting: 'Waiting for the dentist', in_chair: 'With the dentist', payment: 'At the front desk for payment' };
+        in_chair: ['payment', '↩ Return to secretary', 'visits.write'], approval: ['open', '🛡 Approval outcome', 'payments.write'], payment: ['open', 'Take payment & end visit', 'payments.write'] };
+      const waitNote = { waiting: 'Waiting for the dentist', in_chair: 'With the dentist', approval: 'At the front desk for insurance approval', payment: 'At the front desk for payment' };
       const act = (a, st) => {
         const n = next[st];
         if (n && can(n[2])) return n[0] === 'open' ? `<div class="acts"><span class="btn sm primary">${n[1]}</span></div>`
@@ -537,8 +549,9 @@
         const items = appts.filter((a) => a.status === st);
         return `<div class="lane lane-${st}"><h3><span class="lane-dot"></span>${label}<span class="lane-n">${items.length}</span></h3>${items.map((a) => `
           <a class="qcard${vipOf(a).on ? ' vip' : ''}" href="#/visit/${a.id}">${vipOf(a).on ? '<span class="vip-ribbon">VIP</span>' : ''}<div class="t">${esc(a.start_at.slice(11, 16))}${a.dentist_name ? ` · ${esc(a.dentist_name)}` : ''}</div>
-          <div class="n">${vipOf(a).on ? '<span class="vip-star">★</span> ' : ''}${esc(fullName(a))}</div>
+          <div class="n">${vipOf(a).on ? '<span class="vip-star">★</span> ' : ''}${esc(fullName(a))} ${titleTag(a)}</div>
           ${vipNote(a)}
+          ${['waiting', 'in_chair', 'approval'].includes(st) ? apprNote(a) : ''}
           ${a.reason ? `<div class="small muted">${esc(a.reason)}</div>` : ''}
           ${payerTag(a)}
           ${a.allergies || a.medical_history || a.redlisted_at ? `<div class="med-pills">${redTag(a)} ${medPills(a, true)}</div>` : ''}
@@ -590,7 +603,7 @@
       const list = await api('GET', `/api/patients?q=${encodeURIComponent(q)}&limit=200`);
       $('#rows', main).innerHTML = list.map((p) => `<tr class="click" data-id="${p.id}">
         <td class="nowrap"><span class="code">${esc(p.file_no)}</span></td>
-        <td><b>${esc(fullName(p))}</b> ${vipTag(p)}${p.allergies || p.medical_history || p.redlisted_at ? `<div class="med-pills">${redTag(p)} ${medPills(p)}</div>` : ''}</td>
+        <td><b>${esc(fullName(p))}</b> ${vipTag(p)} ${titleTag(p)}${p.allergies || p.medical_history || p.redlisted_at ? `<div class="med-pills">${redTag(p)} ${medPills(p)}</div>` : ''}</td>
         <td class="hide-sm">${age(p.dob) ?? '—'}${p.gender ? ` / ${esc(p.gender[0])}` : ''}</td>
         <td class="nowrap">${esc(p.phone || '—')}</td><td class="hide-sm">${fmtDate(p.last_visit)}</td></tr>`).join('')
         || `<tr><td colspan="5" class="empty">${q ? 'No patient matches this search.' : 'No patients registered yet.'}</td></tr>`;
@@ -632,6 +645,12 @@
             ${fld('insurance_provider', 'Insurance provider', p.insurance_provider, { placeholder: 'e.g. NHIF / SHA, AAR, Jubilee' })}
             ${fld('insurance_number', 'Insurance / member no.', p.insurance_number)}
             ${fld('insurance_limit', 'Insurance limit (amount covered)', p.insurance_limit_cents ? (p.insurance_limit_cents / 100).toFixed(2) : '', { placeholder: 'e.g. 50000 (optional)', inputmode: 'decimal' })}</div></div>
+        <div class="title-box" style="margin-top:14px">
+          <label class="field"><span>🏷 Title <span class="muted" style="font-weight:400">(optional)</span></span>
+            <input name="title" maxlength="40" list="title-suggest" value="${esc(p.title || '')}" placeholder="e.g. Staff, Pastor, Board member, Corporate client"></label>
+          <datalist id="title-suggest">${['Staff', 'Staff family', 'Doctor', 'Pastor', 'Board member', 'Corporate client', 'Student', 'Senior citizen', 'Child'].map((t) => `<option value="${t}">`).join('')}</datalist>
+          <span class="small muted">Shown as a badge next to their name on every screen. Any patient can have one, VIP or not.</span>
+        </div>
         <div class="vip-box${p.vip ? ' on' : ''}" style="margin-top:14px">
           <label class="vip-switch"><input type="checkbox" name="vip" ${p.vip ? 'checked' : ''}><span class="vip-knob"></span>
             <span class="vip-lbl"><b>⭐ VIP patient</b><span class="small muted">Their cards turn gold on every visit, so the whole team knows to give extra care</span></span></label>
@@ -715,7 +734,7 @@
         <div class="avatar">${esc(initials(p))}</div>
         <div class="info"><h1>${esc(fullName(p))} <span class="code small">${esc(p.file_no)}</span></h1>
           <div class="meta"><span>${a !== null ? `${a} yrs` : 'Age not recorded'}${p.gender ? `, ${esc(p.gender)}` : ''}</span>
-          ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span>Last visit: ${fmtDate(p.last_visit)}</span>${payerTag(p)}${p.vip ? `<span class="vip-pill big">⭐ VIP${p.vip_note ? ` · ${esc(p.vip_note)}` : ''}</span>` : ''}
+          ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span>Last visit: ${fmtDate(p.last_visit)}</span>${payerTag(p)}${p.vip ? `<span class="vip-pill big">⭐ VIP${p.vip_note ? ` · ${esc(p.vip_note)}` : ''}</span>` : ''}${titleTag(p, true)}
           ${p.account && p.account.balance_cents > 0 ? `<span class="owe-chip">Balance due: ${fmtMoney(p.account.balance_cents)}</span>` : ''}</div></div>
         <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap">
           ${can('appointments.write') ? `<button class="btn primary" id="p-checkin">Check in now</button><button class="btn" id="p-book">Book appointment</button>` : ''}
@@ -1194,7 +1213,7 @@
     const w = can('appointments.write');
     return `<div class="table-wrap"><table class="table"><thead><tr><th>Time</th><th>Patient</th><th class="hide-sm">Reason</th><th class="hide-sm">Dentist</th><th>Status</th><th></th></tr></thead><tbody>
       ${list.map((a) => `<tr${vipOf(a).on ? ' class="vip-row"' : ''}><td class="nowrap">${esc(a.start_at.slice(11, 16))}</td>
-        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${vipTag(a)} ${redTag(a)} ${medPills(a)}${vipOf(a).on && vipOf(a).note ? `<div class="small vip-why-row">⭐ ${esc(vipOf(a).note)}</div>` : ''}</td>
+        <td><a href="#/patients/${a.patient_id}"><b>${esc(fullName(a))}</b></a> ${vipTag(a)} ${titleTag(a)} ${redTag(a)} ${medPills(a)}${vipOf(a).on && vipOf(a).note ? `<div class="small vip-why-row">⭐ ${esc(vipOf(a).note)}</div>` : ''}</td>
         <td class="hide-sm">${esc(a.reason || '—')}</td><td class="hide-sm">${esc(a.dentist_name || '—')}</td>
         <td><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span></td>
         <td class="nowrap">${a.status === 'requested' ? approveBtns(a) : mayOpen(a) ? `<a class="btn sm primary" href="#/visit/${a.id}">Open</a>${w ? ` <button class="btn sm" data-aedit="${a.id}">Edit</button>` : ''}`
@@ -1214,7 +1233,7 @@
   const mayOpen = (a) => state.user.role !== 'dentist' || !a.dentist_id || a.dentist_id === state.user.id;
   // Which visit steps this user may move an appointment to (the server checks the same rules)
   function mayStep(from, to) {
-    if (to === 'requested') return false;   // only a red-listed booking starts there
+    if (to === 'requested' || to === 'approval') return false;   // a red-listed booking starts there; approval is sent from the visit screen
     if (from === 'requested') return to === 'cancelled' || (to === 'scheduled' && can('redlist.manage')) || state.user.role === 'admin';
     if (to === 'no_show') return from === 'scheduled' || from === 'waiting';
     if (to === 'in_chair' || to === 'payment') return can('visits.write');            // dentists only
@@ -1314,24 +1333,56 @@
     await load();
   }
 
+  // The front desk's answer to an insurance approval request: resolves to { approval_status, approval_reply } or null
+  function askApprovalOutcome(d) {
+    return new Promise((resolve) => {
+      let done = false;
+      const form = openModal({
+        title: '🛡 Insurance approval outcome', submitLabel: 'Send back to the dentist',
+        body: `<p style="margin-top:0"><b>${esc(fullName(d.patient))}</b>${d.patient.insurance_provider ? ` · ${esc(d.patient.insurance_provider)}` : ''}</p>
+          ${d.appointment.approval_request ? `<div class="appr-note pending big" style="margin:0 0 12px"><b>The dentist asks approval for:</b> ${esc(d.appointment.approval_request)}</div>` : ''}
+          <div class="lbl req">Outcome</div>
+          <div class="pay-options appr-opts">
+            <label class="chip-radio"><input type="radio" name="approval_status" value="approved" required><span>✓ Approved</span></label>
+            <label class="chip-radio"><input type="radio" name="approval_status" value="denied"><span>✕ Denied</span></label>
+            <label class="chip-radio"><input type="radio" name="approval_status" value="later"><span>📅 Approval another day</span></label></div>
+          <label class="field" style="margin-top:12px"><span id="appr-lbl">Note</span>
+            <input name="approval_reply" maxlength="300" placeholder="Approval no., what was approved, why it was denied, or when it will be done"></label>
+          <p class="small muted">The patient goes back to the dentist's Waiting queue with this outcome, and the dentist is alerted.</p>`,
+        onSubmit: async (v) => {
+          if (!v.approval_status) throw new Error('Choose the outcome.');
+          if (v.approval_status === 'denied' && !String(v.approval_reply || '').trim()) throw new Error('Write why the insurer denied the approval.');
+          done = true; resolve({ approval_status: v.approval_status, approval_reply: String(v.approval_reply || '').trim() });
+        },
+        onClose: () => { if (!done) resolve(null); },
+      });
+      form.addEventListener('change', (e) => {
+        if (e.target.name !== 'approval_status') return;
+        const lbl = $('#appr-lbl', form); const den = e.target.value === 'denied';
+        lbl.textContent = den ? 'Why was it denied?' : e.target.value === 'later' ? 'When / why another day (optional)' : 'Approval no. / details (optional)';
+        lbl.classList.toggle('req', den);
+      });
+    });
+  }
+
   // ------------------------------------------------------------------ the visit screen (opened from the queue)
   // Everything for one visit in one place: patient summary, queue step, doctor's notes, payment and photos.
   // All of it is saved into the patient's record (Visit history).
   async function viewVisit(main, m, view) {
     const apptId = Number(m[1]);
     const NEXT = { scheduled: ['waiting', '✓ Patient has arrived', 'appointments.write'], waiting: ['in_chair', '→ Call to the chair', 'visits.write'],
-      in_chair: ['payment', '↩ Return to secretary for payment', 'visits.write'], payment: ['done', '✓ End visit', 'payments.write'],
+      in_chair: ['payment', '↩ Return to secretary for payment', 'visits.write'], approval: ['waiting', '🛡 Send back to the dentist with the outcome', 'payments.write'], payment: ['done', '✓ End visit', 'payments.write'],
       no_show: ['waiting', '✓ Arrived late: check in', 'appointments.write'] };
-    const WAIT = { waiting: 'Waiting for the dentist to call them in', in_chair: 'With the dentist', payment: 'Sent to the front desk for payment' };
+    const WAIT = { waiting: 'Waiting for the dentist to call them in', in_chair: 'With the dentist', approval: 'With the front desk for insurance approval', payment: 'Sent to the front desk for payment' };
     main.innerHTML = `<div id="v-head"></div><div class="visit-grid"><div id="v-left"></div><div id="v-right"></div></div>`;
     let d = null; let notesDirty = false; let staff = []; let payOpen = false; let costOpen = false; let notesLocked = null;
     // nothing can be added to the visit until the dentist has called the patient in
-    const started = () => ['in_chair', 'payment', 'done'].includes(d.appointment.status);
+    const started = () => ['in_chair', 'approval', 'payment', 'done'].includes(d.appointment.status);
     // the dentist writes notes, photos and cash costs while the patient is in the chair; the desk may add the insurance amount
     // until the visit ends; the admin can correct a visit at any stage
     const inChair = () => d.appointment.status === 'in_chair' || (state.user.role === 'admin' && started());
     // a dentist can add or correct a cash patient's cost after the chair too (at the desk or once finished), like the admin
-    const costOpenNow = () => inChair() || (insured(d.patient) && d.appointment.status === 'payment')
+    const costOpenNow = () => inChair() || (insured(d.patient) && ['approval', 'payment'].includes(d.appointment.status))
       || (!insured(d.patient) && state.user.role === 'dentist' && can('charges.write') && started());
     const closedNote = (what) => `<div class="lock-note">🔒 ${what} closed: the patient has left the chair.</div>`;
     const atDesk = () => ['payment', 'done'].includes(d.appointment.status);   // payment is taken after the dentist returns the patient
@@ -1343,7 +1394,8 @@
       const n = NEXT[a.status];
       const action = a.status === 'done' ? '<span class="saved-note">✓ This visit is finished.</span>'
         : n && can(n[2]) ? `<button class="btn primary" id="v-next" data-status="${n[0]}">${n[1]}</button>
-          ${a.status === 'scheduled' && can('appointments.write') ? '<button class="btn" data-status="no_show" title="The patient did not come: they will be red-listed">✕ Missed</button>' : ''}`
+          ${a.status === 'scheduled' && can('appointments.write') ? '<button class="btn" data-status="no_show" title="The patient did not come: they will be red-listed">✕ Missed</button>' : ''}
+          ${a.status === 'in_chair' && insured(p) && can('visits.write') ? '<button class="btn" data-status="approval" title="The insurer must approve the treatment first: the secretary gets the approval and sends the patient back to you">🛡 Send to secretary for approval</button>' : ''}`
         : WAIT[a.status] ? `<span class="q-note">${WAIT[a.status]}</span>` : '';
       // earlier visits (not counting this one) and scanned paper files: tells the dentist whether there is any history to look at
       const prior = Math.max(0, (p.visit_count || 0) - (d.visit_exists ? 1 : 0)), firstVisit = !prior && !p.record_count;
@@ -1352,11 +1404,12 @@
         <div class="avatar">${esc(initials(p))}</div>
         <div class="info"><h1><a href="#/patients/${p.id}" title="Open the patient file">${esc(fullName(p))}</a> <span class="code small">${esc(p.file_no)}</span></h1>
           <div class="meta"><span>${ag !== null ? `${ag} yrs` : 'Age not recorded'}${p.gender ? `, ${esc(p.gender)}` : ''}</span>
-            ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span> ${fmtAppt(a.start_at)}</span>${payerTag(p)}${p.vip ? `<span class="vip-pill big">⭐ VIP${p.vip_note ? ` · ${esc(p.vip_note)}` : ''}</span>` : ''}
+            ${p.phone ? `<a class="tel" href="tel:${esc(p.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(p.phone)}</a>` : ''}<span><span class="badge ${a.status}">${STATUS_LABEL[a.status]}</span> ${fmtAppt(a.start_at)}</span>${payerTag(p)}${p.vip ? `<span class="vip-pill big">⭐ VIP${p.vip_note ? ` · ${esc(p.vip_note)}` : ''}</span>` : ''}${titleTag(p, true)}
             ${can('visits.read') && firstVisit ? '<span class="first-visit" title="No earlier visits or old records in DentoSense">✨ First visit</span>' : ''}
             ${a.reason && !can('visits.read') ? `<span>Reason: <b>${esc(a.reason)}</b></span>` : ''}</div>
           ${p.medications ? `<div class="small" style="margin-top:6px"><b>Medications:</b> ${esc(p.medications)}</div>` : ''}</div>
         <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${can('visits.read') && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${hist}${action}</div></div>
+        ${['waiting', 'in_chair', 'approval'].includes(a.status) ? apprNote(a, true) : ''}
         ${medAlert(p)}</div>`;
     }
 
@@ -1660,6 +1713,19 @@
       const b = e.target.closest('[data-status]');
       if (!b || !b.closest('#v-head')) return;
       const to = b.dataset.status;
+      let extra = {};
+      if (to === 'approval') {
+        if (!(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
+        const req = prompt(`Send ${fullName(d.patient)} to the secretary for insurance approval?\n\nWhat needs the insurer's approval (required), e.g. "Root canal 36 + crown":`, (d.visit && d.visit.treatment_plan) || '');
+        if (req === null) return;
+        if (!req.trim()) { toast("Write what needs the insurer's approval.", 'error'); return; }
+        extra = { approval_request: req.trim() };
+      }
+      if (to === 'waiting' && d.appointment.status === 'approval') {
+        const out = await askApprovalOutcome(d);
+        if (!out) return;
+        extra = out;
+      }
       if (to === 'no_show' && !confirm(`Mark this appointment as missed?\n\n${fullName(d.patient)} will be red-listed: their next booking will need a dentist's approval.`)) return;
       if (to === 'payment') {
         if (!(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
@@ -1678,7 +1744,9 @@
       }
       b.disabled = true;
       try {
-        await api('PUT', `/api/appointments/${apptId}`, { status: b.dataset.status });
+        await api('PUT', `/api/appointments/${apptId}`, { status: b.dataset.status, ...extra });
+        if (to === 'approval') toast('Sent to the secretary for insurance approval. You will be alerted when the patient is sent back.', 'success');
+        if (extra.approval_status) toast('Sent back to the dentist with the outcome. They have been alerted.', 'success');
         if (to === 'payment') toast('Sent to the front desk for payment.', 'success');
         if (to === 'done') toast('Visit ended. Everything is saved in the patient record.', 'success');
         await refresh(true);
