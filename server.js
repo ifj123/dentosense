@@ -209,7 +209,23 @@ addColumn('patients', 'title', 'TEXT');
 // the desk sends them back with the outcome (approved / denied / to be done another day)
 addColumn('appointments', 'approval_status', 'TEXT');    // pending | approved | denied | later
 addColumn('appointments', 'approval_request', 'TEXT');   // what the dentist needs approved
-addColumn('appointments', 'approval_reply', 'TEXT');     // the front desk's note (approval no., reason denied, when)   // clinical examination findings (between complaint and investigations)
+addColumn('appointments', 'approval_reply', 'TEXT');     // the front desk's note (approval no., reason denied, when)
+addColumn('appointments', 'approval_plan', 'TEXT');      // the treatment plan and what to charge, as sent with the request
+addColumn('appointments', 'approval_billing', 'TEXT');
+// the front desk can send a patient back from payment to the dentist to correct a mistake, with the reason (cleared when the dentist returns them)
+addColumn('appointments', 'return_note', 'TEXT');
+// Reminders to contact a patient (recall, review), set by the dentist during a visit; listed for every role on the Reminders page
+db.exec(`CREATE TABLE IF NOT EXISTS reminders (
+  id INTEGER PRIMARY KEY,
+  patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  appointment_id INTEGER REFERENCES appointments(id) ON DELETE SET NULL,
+  due_on TEXT NOT NULL,
+  note TEXT,
+  created_by INTEGER REFERENCES users(id), created_at TEXT NOT NULL,
+  done_at TEXT, done_by INTEGER REFERENCES users(id), done_note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(done_at, due_on);
+CREATE INDEX IF NOT EXISTS idx_reminders_patient ON reminders(patient_id);`);   // clinical examination findings (between complaint and investigations)
 // Red list: a patient who missed an appointment. While red-listed, bookings made by the front desk wait for a dentist's approval.
 addColumn('patients', 'redlisted_at', 'TEXT');
 // how much the insurer covers for this patient (shown to the dentist during the visit)
@@ -935,6 +951,7 @@ route('GET', '/api/appointments/:id/visit', 'appointments.read', (ctx) => {
     // what the front desk needs for the bill and the insurance claim, without the rest of the clinical notes
     bill: v && can(ctx.user, 'payments.read') ? { status: v.bill_status, note: v.bill_note } : null,
     treatment_info: v && can(ctx.user, 'payments.read') ? { treatment: v.treatment, billing: v.billing, medicine: v.medicine, dentist_name: v.dentist_name, updated_at: v.updated_at } : null,
+    reminders: all(`${REMINDER_SELECT} WHERE r.patient_id = ? AND r.done_at IS NULL ORDER BY r.due_on, r.id`, appointment.patient_id),
   };
 });
 
@@ -1572,6 +1589,71 @@ route('POST', '/api/claims/:id/reject', 'claims.manage', async (ctx) => {
 });
 
 // ---------------------------------------------------------------------------
+// API: reminders to contact a patient (e.g. "recall in 6 months"). The dentist sets them during a visit;
+// everyone sees them on the Reminders page, and the front desk (or a dentist) marks them done once the patient is contacted.
+// ---------------------------------------------------------------------------
+const REMINDER_SELECT = `SELECT r.*, p.first_name, p.last_name, p.file_no, p.phone, p.alt_phone, p.payer_type, p.title AS patient_title, p.vip AS patient_vip,
+                          cu.full_name AS created_by_name, du.full_name AS done_by_name, a.start_at AS visit_at
+                        FROM reminders r JOIN patients p ON p.id = r.patient_id LEFT JOIN users cu ON cu.id = r.created_by
+                        LEFT JOIN users du ON du.id = r.done_by LEFT JOIN appointments a ON a.id = r.appointment_id`;
+const remindersDue = () => get(`SELECT COUNT(*) AS n FROM reminders WHERE done_at IS NULL AND due_on <= ?`, localDate()).n;
+route('GET', '/api/reminders', 'patients.read', (ctx) => {
+  const day = localDate();
+  if (ctx.query.patient_id) return { reminders: all(`${REMINDER_SELECT} WHERE r.patient_id = ? ORDER BY r.done_at IS NOT NULL, r.due_on DESC`, intId(ctx.query.patient_id)) };
+  const status = ['due', 'upcoming', 'done'].includes(ctx.query.status) ? ctx.query.status : 'due';
+  const where = { due: 'r.done_at IS NULL AND r.due_on <= ?1', upcoming: 'r.done_at IS NULL AND r.due_on > ?1', done: 'r.done_at IS NOT NULL AND ?1 = ?1' }[status];
+  const order = status === 'done' ? 'r.done_at DESC' : 'r.due_on, r.id';
+  const counts = get(`SELECT SUM(done_at IS NULL AND due_on <= ?1) AS due, SUM(done_at IS NULL AND due_on > ?1) AS upcoming, SUM(done_at IS NOT NULL) AS done FROM reminders`, day);
+  return { status, today: day, reminders: all(`${REMINDER_SELECT} WHERE ${where} ORDER BY ${order} LIMIT 1000`, day),
+    counts: { due: counts.due || 0, upcoming: counts.upcoming || 0, done: counts.done || 0 } };
+});
+route('GET', '/api/reminders/due-count', 'patients.read', () => ({ due: remindersDue() }));
+route('POST', '/api/reminders', 'patients.read', async (ctx) => {
+  if (!can(ctx.user, 'visits.write') && ctx.user.role !== 'admin') throw new HttpError(403, 'The dentist sets reminders during the visit.');
+  const b = await ctx.body();
+  const pid = intId(b.patient_id); getPatient(pid);
+  const apptId = b.appointment_id ? intId(b.appointment_id) : null;
+  if (apptId) {
+    const a = get(`SELECT * FROM appointments WHERE id = ?`, apptId);
+    if (!a || a.patient_id !== pid) throw new HttpError(400, 'That visit belongs to another patient.');
+    assertOwnAppt(ctx.user, a);
+  }
+  const due_on = String(b.due_on || '');
+  if (!isDate(due_on)) throw new HttpError(400, 'Choose when to remind the patient.');
+  if (due_on < localDate()) throw new HttpError(400, 'The reminder date is in the past.');
+  const note = str(b.note, 300);
+  const id = Number(run(`INSERT INTO reminders (patient_id, appointment_id, due_on, note, created_by, created_at) VALUES (?,?,?,?,?,?)`,
+    pid, apptId, due_on, note, ctx.user.id, nowIso()).lastInsertRowid);
+  const summary = `set a reminder for ${patientName(pid)} on ${due_on}${note ? ` (${note})` : ''}`;
+  audit(ctx.user, 'reminder.create', 'patient', pid, summary);
+  broadcast(ctx.user, { type: 'reminder', action: 'created', id, patient_id: pid, summary });
+  return get(`${REMINDER_SELECT} WHERE r.id = ?`, id);
+});
+route('POST', '/api/reminders/:id/done', 'patients.read', async (ctx) => {
+  if (!can(ctx.user, 'appointments.write') && !can(ctx.user, 'visits.write')) throw new HttpError(403, 'You cannot mark reminders as done.');
+  const id = intId(ctx.params.id);
+  const r = get(`SELECT * FROM reminders WHERE id = ?`, id);
+  if (!r) throw new HttpError(404, 'Reminder not found.');
+  const b = await ctx.body();
+  if (b.undo) run(`UPDATE reminders SET done_at = NULL, done_by = NULL, done_note = NULL WHERE id = ?`, id);
+  else run(`UPDATE reminders SET done_at = ?, done_by = ?, done_note = ? WHERE id = ?`, nowIso(), ctx.user.id, str(b.note, 300), id);
+  const summary = b.undo ? `reopened a reminder for ${patientName(r.patient_id)}` : `marked the reminder for ${patientName(r.patient_id)} as done${str(b.note, 300) ? ` (${str(b.note, 300)})` : ''}`;
+  audit(ctx.user, 'reminder.done', 'patient', r.patient_id, summary);
+  broadcast(ctx.user, { type: 'reminder', action: 'updated', id, patient_id: r.patient_id, summary });
+  return get(`${REMINDER_SELECT} WHERE r.id = ?`, id);
+});
+route('DELETE', '/api/reminders/:id', 'patients.read', (ctx) => {
+  const id = intId(ctx.params.id);
+  const r = get(`SELECT * FROM reminders WHERE id = ?`, id);
+  if (!r) throw new HttpError(404, 'Reminder not found.');
+  if (ctx.user.role !== 'admin' && r.created_by !== ctx.user.id) throw new HttpError(403, 'Only the dentist who set this reminder (or an administrator) can delete it.');
+  run(`DELETE FROM reminders WHERE id = ?`, id);
+  const summary = `deleted a reminder for ${patientName(r.patient_id)} (${r.due_on})`;
+  audit(ctx.user, 'reminder.delete', 'patient', r.patient_id, summary);
+  broadcast(ctx.user, { type: 'reminder', action: 'deleted', id, patient_id: r.patient_id, summary });
+});
+
+// ---------------------------------------------------------------------------
 // API: appointments & today's queue
 // ---------------------------------------------------------------------------
 const APPT_STATUSES = ['requested', 'scheduled', 'waiting', 'in_chair', 'approval', 'payment', 'done', 'cancelled', 'no_show'];   // approval: with the front desk for the insurer's approval   // requested: waiting for a dentist's approval (red-listed patient)
@@ -1710,12 +1792,13 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   }
   // insurance approval: the dentist sends an insurance patient with what needs approving; only the front desk sends them back, with the outcome
   const APPROVAL_LABEL = { approved: 'approved', denied: 'denied', later: 'to be done another day' };
-  let appr = { status: a.approval_status, request: a.approval_request, reply: a.approval_reply };
+  let appr = { status: a.approval_status, request: a.approval_request, reply: a.approval_reply, plan: a.approval_plan, billing: a.approval_billing };
   if (status === 'approval' && a.status !== 'approval') {
     if (!isInsured(a.patient_id)) throw new HttpError(400, 'Only insurance patients are sent for insurance approval.');
-    const request = str(b.approval_request, 500);
-    if (!request) throw new HttpError(400, 'Write what needs the insurer\'s approval (e.g. Root canal 36 + crown).');
-    appr = { status: 'pending', request, reply: null };
+    // the treatment plan and what to charge (from the doctor's notes) go to the front desk with the request
+    const v = get(`SELECT treatment_plan, billing FROM visits WHERE appointment_id = ?`, id) || {};
+    if (!v.treatment_plan && !v.billing) throw new HttpError(400, 'Write the treatment plan and what to charge in the notes first: they are sent to the secretary for the approval.');
+    appr = { status: 'pending', request: str(b.approval_request, 500), reply: null, plan: v.treatment_plan || null, billing: v.billing || null };
   }
   if (a.status === 'approval' && status !== 'approval' && ctx.user.role !== 'admin') {
     if (status === 'waiting') {
@@ -1724,10 +1807,15 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   }
   if (a.status === 'approval' && status === 'waiting') {
     if (!APPROVAL_LABEL[b.approval_status]) throw new HttpError(400, 'Choose the outcome: approved, denied or to be done another day.');
-    appr = { status: b.approval_status, request: a.approval_request, reply: str(b.approval_reply, 300) };
+    appr = { ...appr, status: b.approval_status, reply: str(b.approval_reply, 300) };
     if (appr.status === 'denied' && !appr.reply) throw new HttpError(400, 'Write why the insurer denied the approval.');
   }
-  if (a.status === 'approval' && status === 'in_chair' && appr.status === 'pending') appr.status = null;   // the dentist took the patient back before an answer
+  if (a.status === 'approval' && status === 'in_chair' && appr.status === 'pending') appr.status = null;
+  // the front desk sends a patient back from payment to the dentist to correct something entered by mistake
+  const sentBack = a.status === 'payment' && status === 'waiting';
+  if (sentBack && !can(ctx.user, 'payments.write') && ctx.user.role !== 'admin') throw new HttpError(403, 'The front desk sends the patient back to the dentist.');
+  const returnNote = sentBack ? str(b.return_note, 300) : status === 'payment' || status === 'done' ? null : a.return_note;
+  if (sentBack && !returnNote) throw new HttpError(400, 'Write what needs correcting (e.g. wrong tooth in the treatment, cost entered twice).');   // the dentist took the patient back before an answer
   // a dentist who calls in a patient meant for "any dentist" takes them on
   const takeOn = status === 'in_chair' && a.status !== 'in_chair' && !a.dentist_id && ctx.user.role === 'dentist' && b.dentist_id === undefined;
   const start_at = b.start_at !== undefined ? required(b.start_at, 'Date and time', 16) : a.start_at;
@@ -1738,21 +1826,22 @@ route('PUT', '/api/appointments/:id', 'appointments.write', async (ctx) => {
   // moving it (time, length, dentist) or bringing a cancelled one back must not double-book the dentist
   const moved = start_at !== a.start_at || duration !== a.duration_min || (dentist !== a.dentist_id && !takeOn)
     || (ACTIVE_STATUSES.includes(status) && !ACTIVE_STATUSES.includes(a.status));
-  if (moved && ACTIVE_STATUSES.includes(status) && a.status !== 'approval') assertNoBookingClash(dentist, start_at, duration, id);   // back from approval: same visit, not a new booking
+  if (moved && ACTIVE_STATUSES.includes(status) && a.status !== 'approval' && !sentBack) assertNoBookingClash(dentist, start_at, duration, id);   // back from approval: same visit, not a new booking
   const arriving = status === 'waiting' && !['waiting', 'in_chair', 'approval', 'payment', 'done'].includes(a.status);
   const lim = arriving || (b.insurance_limit !== undefined && isInsured(a.patient_id)) ? arrivalLimit(b, a.patient_id) : null;
   const limit = lim ? lim.cents : a.visit_limit_cents, limitHidden = lim ? lim.hidden : a.visit_limit_hidden;
   const vip = b.vip !== undefined ? (b.vip === true || b.vip === 'on' || b.vip === 1 ? 1 : 0) : a.vip;
   const vipNote = !vip ? null : b.vip_note !== undefined ? str(b.vip_note, 200) : a.vip_note;
-  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, visit_limit_cents = ?, visit_limit_hidden = ?, vip = ?, vip_note = ?, approval_status = ?, approval_request = ?, approval_reply = ?, updated_at = ? WHERE id = ?`,
-    status, start_at, duration, dentist, reason, limit, limitHidden, vip, vipNote, appr.status, appr.request, appr.reply, nowIso(), id);
+  run(`UPDATE appointments SET status = ?, start_at = ?, duration_min = ?, dentist_id = ?, reason = ?, visit_limit_cents = ?, visit_limit_hidden = ?, vip = ?, vip_note = ?, approval_status = ?, approval_request = ?, approval_reply = ?, approval_plan = ?, approval_billing = ?, return_note = ?, updated_at = ? WHERE id = ?`,
+    status, start_at, duration, dentist, reason, limit, limitHidden, vip, vipNote, appr.status, appr.request, appr.reply, appr.plan, appr.billing, returnNote, nowIso(), id);
   // missed -> red-listed; attending (called into the chair) takes them off the list again
   if (status === 'no_show' && a.status !== 'no_show') run(`UPDATE patients SET redlisted_at = ?, redlist_note = ? WHERE id = ?`, nowIso(), `Missed the appointment of ${niceDateTime(a.start_at)}`, a.patient_id);
   // attending (called into the chair) or a dentist approving their booking takes them off the red list
   if ((status === 'in_chair' && a.status !== 'in_chair') || (a.status === 'requested' && status === 'scheduled')) run(`UPDATE patients SET redlisted_at = NULL, redlist_note = NULL WHERE id = ?`, a.patient_id);
-  const label = { requested: 'waiting for approval', scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', approval: `sent for insurance approval (${appr.request})`, payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'missed the appointment, now red-listed' };
+  const label = { requested: 'waiting for approval', scheduled: 'scheduled', waiting: 'marked as arrived', in_chair: 'called in', approval: `sent for insurance approval (${String(appr.plan || appr.billing || appr.request || '').replace(/\s+/g, ' ').slice(0, 80)})`, payment: 'ready for payment', done: 'visit ended', cancelled: 'cancelled', no_show: 'missed the appointment, now red-listed' };
   if (a.status === 'requested' && status === 'scheduled') label.scheduled = 'approved the booking (off the red list)';
   if (a.status === 'requested' && status === 'cancelled') label.cancelled = 'declined the booking';
+  if (sentBack) label.waiting = `sent back to the dentist to correct (${returnNote})`;
   if (a.status === 'approval' && status === 'waiting') label.waiting = `insurance approval ${APPROVAL_LABEL[appr.status]}${appr.reply ? ` (${appr.reply})` : ''}, back to the dentist`;
   const summary = status !== a.status ? `${label[status]}: ${patientName(a.patient_id)}` : `changed an appointment for ${patientName(a.patient_id)}`;
   audit(ctx.user, 'appointment.update', 'patient', a.patient_id, summary);

@@ -317,6 +317,15 @@ async function main() {
     // once the patient has left the chair the dentist's part is closed (the admin can still correct it)
     assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { diagnosis: 'late' })).status, 409, 'no notes after leaving the chair');
     assert.equal((await dent('POST', `/api/patients/${wpid}/images`, png, { 'Content-Type': 'image/png', 'X-Appointment-Id': String(wappt) })).status, 409, 'no photos after leaving the chair');
+    // the front desk can send the patient back to the dentist to correct a mistake, with the reason
+    assert.equal((await sec('PUT', `/api/appointments/${wappt}`, { status: 'waiting' })).status, 400, 'sending back needs a reason');
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}`, { status: 'waiting', return_note: 'x' })).status, 403, 'the front desk sends them back');
+    r = await sec('PUT', `/api/appointments/${wappt}`, { status: 'waiting', return_note: 'Wrong tooth in treatment done' });
+    assert.equal(r.status, 200, 'desk sends the patient back'); assert.equal(r.data.status, 'waiting'); assert.equal(r.data.return_note, 'Wrong tooth in treatment done');
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}`, { status: 'in_chair' })).status, 200, 'dentist calls them in again');
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { treatment: 'Composite 11' })).status, 200, 'and corrects the notes');
+    r = await dent('PUT', `/api/appointments/${wappt}`, { status: 'payment' });
+    assert.equal(r.data.status, 'payment'); assert.equal(r.data.return_note, null, 'reason cleared once back at the desk');
     // ...except the cash cost: the dentist can still add or correct it, like the admin
     const lateCost = (await dent('POST', '/api/charges', { patient_id: wpid, appointment_id: wappt, amount: '1', description: 'x' })).data;
     assert.ok(lateCost.id, 'dentist adds a cash cost after leaving the chair');
@@ -360,17 +369,40 @@ async function main() {
       await dent('PUT', `/api/appointments/${ia}`, { status: 'in_chair' });
       // insurance approval: the dentist sends the patient to the desk, the desk sends them back with the outcome
       assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'approval' })).status, 400, 'say what needs approval');
-      r = await dent('PUT', `/api/appointments/${ia}`, { status: 'approval', approval_request: 'RCT 36 + crown' });
+      assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'approval', approval_request: 'urgent' })).status, 400, 'the plan / what to charge must be in the notes');
+      await dent('PUT', `/api/appointments/${ia}/visit`, { treatment_plan: 'RCT 36 + crown', billing: 'RCT 36; Crown 36' });
+      r = await dent('PUT', `/api/appointments/${ia}`, { status: 'approval', approval_request: 'urgent' });
       assert.equal(r.status, 200); assert.equal(r.data.status, 'approval'); assert.equal(r.data.approval_status, 'pending');
+      assert.equal(r.data.approval_plan, 'RCT 36 + crown'); assert.equal(r.data.approval_billing, 'RCT 36; Crown 36', 'plan and what to charge go to the desk');
+      assert.equal((await sec('GET', `/api/appointments/${ia}/visit`)).data.appointment.approval_billing, 'RCT 36; Crown 36', 'the desk sees it on the visit');
       assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'waiting', approval_status: 'approved' })).status, 403, 'the desk sends them back, not the dentist');
       assert.equal((await sec('PUT', `/api/appointments/${ia}`, { status: 'done' })).status, 400, 'no ending the visit from approval');
       assert.equal((await sec('PUT', `/api/appointments/${ia}`, { status: 'waiting' })).status, 400, 'outcome required');
       assert.equal((await sec('PUT', `/api/appointments/${ia}`, { status: 'waiting', approval_status: 'denied' })).status, 400, 'a denial needs a reason');
       r = await sec('PUT', `/api/appointments/${ia}`, { status: 'waiting', approval_status: 'approved', approval_reply: 'APP-77' });
       assert.equal(r.status, 200, 'desk sends the patient back'); assert.equal(r.data.status, 'waiting');
-      assert.equal(r.data.approval_status, 'approved'); assert.equal(r.data.approval_reply, 'APP-77'); assert.equal(r.data.approval_request, 'RCT 36 + crown');
+      assert.equal(r.data.approval_status, 'approved'); assert.equal(r.data.approval_reply, 'APP-77'); assert.equal(r.data.approval_request, 'urgent'); assert.equal(r.data.approval_plan, 'RCT 36 + crown');
       assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'in_chair' })).data.status, 'in_chair', 'dentist calls them in again');
       assert.equal((await dent('PUT', `/api/appointments/${ap}`, { status: 'approval', approval_request: 'x' })).status, 400, 'cash patients are not sent for approval');
+      // reminders: the dentist sets one during the visit; everyone sees them; the desk marks them done
+      const tom = new Date(Date.now() + 864e5); const ymd = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+      assert.equal((await sec('POST', '/api/reminders', { patient_id: ip.id, due_on: ymd(tom) })).status, 403, 'the dentist sets reminders');
+      assert.equal((await dent('POST', '/api/reminders', { patient_id: ip.id, appointment_id: ia, due_on: '2020-01-01' })).status, 400, 'not in the past');
+      const rm1 = (await dent('POST', '/api/reminders', { patient_id: ip.id, appointment_id: ia, due_on: ymd(tom), note: 'Review RCT 36' })).data;
+      assert.ok(rm1.id); assert.equal(rm1.note, 'Review RCT 36');
+      const rm2 = (await dent('POST', '/api/reminders', { patient_id: ip.id, due_on: ymd(new Date()), note: 'Call today' })).data;
+      r = await sec('GET', '/api/reminders?status=upcoming');
+      assert.ok(r.data.reminders.some((x) => x.id === rm1.id), 'upcoming list');
+      r = await sec('GET', '/api/reminders?status=due');
+      assert.ok(r.data.reminders.some((x) => x.id === rm2.id), 'due today'); assert.ok(r.data.counts.due >= 1);
+      assert.ok((await sec('GET', '/api/reminders/due-count')).data.due >= 1);
+      assert.ok((await dent('GET', `/api/appointments/${ia}/visit`)).data.reminders.some((x) => x.id === rm1.id), 'shown on the visit');
+      r = await sec('POST', `/api/reminders/${rm2.id}/done`, { note: 'Called, booked' });
+      assert.ok(r.data.done_at); assert.equal(r.data.done_note, 'Called, booked');
+      assert.ok((await sec('GET', '/api/reminders?status=done')).data.reminders.some((x) => x.id === rm2.id), 'done list');
+      assert.equal((await sec('DELETE', `/api/reminders/${rm1.id}`)).status, 403, 'only the dentist who set it deletes it');
+      assert.equal((await dent2('DELETE', `/api/reminders/${rm1.id}`)).status, 403);
+      assert.equal((await dent('DELETE', `/api/reminders/${rm1.id}`)).status, 200);
       assert.equal((await dent('PUT', `/api/appointments/${ia}/bill`, { status: 'no_bill', note: 'x' })).status, 403, 'insurance: the front desk decides');
       assert.equal((await sec('PUT', `/api/appointments/${ia}/bill`, { status: 'no_bill' })).status, 400, 'a reason is required');
       assert.equal((await sec('PUT', `/api/appointments/${ia}/bill`, { status: 'no_bill', note: 'Review visit' })).data.status, 'no_bill');

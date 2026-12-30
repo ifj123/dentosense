@@ -199,7 +199,7 @@
     return o;
   }
   const fld = (name, label, value = '', o = {}) => {
-    const attrs = `name="${name}" ${o.req ? 'required' : ''} ${o.placeholder ? `placeholder="${esc(o.placeholder)}"` : ''} ${o.max ? `max="${o.max}"` : ''}`;
+    const attrs = `name="${name}" ${o.req ? 'required' : ''} ${o.placeholder ? `placeholder="${esc(o.placeholder)}"` : ''} ${o.max ? `max="${o.max}"` : ''} ${o.min ? `min="${o.min}"` : ''}`;
     let input;
     if (o.textarea) input = `<textarea ${attrs}>${esc(value)}</textarea>`;
     else if (o.options) input = `<select ${attrs}>${o.options.map((x) => { const [v, l] = Array.isArray(x) ? x : [x, x]; return `<option value="${esc(v)}" ${String(v) === String(value ?? '') ? 'selected' : ''}>${esc(l)}</option>`; }).join('')}</select>`;
@@ -237,7 +237,9 @@
     if (!a || !a.approval_status || !APPROVAL_OUT[a.approval_status]) return '';
     const [ic, lbl] = APPROVAL_OUT[a.approval_status];
     return `<div class="appr-note ${a.approval_status}${big ? ' big' : ''}"><b>🛡 ${ic} ${lbl}</b>${a.approval_reply ? `: ${esc(a.approval_reply)}` : ''}
-      ${a.approval_request ? `<div class="appr-req">For: ${esc(a.approval_request)}</div>` : ''}</div>`;
+      ${a.approval_plan ? `<div class="appr-req">📋 Treatment plan: ${esc(a.approval_plan)}</div>` : ''}
+      ${a.approval_billing ? `<div class="appr-req">🧾 What to charge: ${esc(a.approval_billing)}</div>` : ''}
+      ${a.approval_request ? `<div class="appr-req">${a.approval_plan || a.approval_billing ? '✎ Note' : 'For'}: ${esc(a.approval_request)}</div>` : ''}</div>`;
   };
   const vipNote = (x) => vipOf(x).on && vipOf(x).note ? `<div class="vip-note">“${esc(vipOf(x).note)}”</div>` : '';
   const payerTag = (p) => p.payer_type && PAYER_LABEL[p.payer_type]
@@ -326,7 +328,7 @@
     const mine = ev.by_id === state.user?.id;
     const dentist = state.user?.role === 'dentist';
     const forOtherDentist = dentist && ev.type === 'appointment' && ev.dentist_id && ev.dentist_id !== state.user.id;
-    const nowWaiting = ev.type === 'appointment' && ev.status === 'waiting' && (ev.action === 'created' || /arrived|insurance approval/.test(ev.summary || ''));
+    const nowWaiting = ev.type === 'appointment' && ev.status === 'waiting' && (ev.action === 'created' || /arrived|insurance approval|sent back/.test(ev.summary || ''));
     if (!mine && !forOtherDentist) {
       if (dentist && nowWaiting) toast(`🔔 ${ev.dentist_id ? 'Your patient' : 'For any dentist'}: ${ev.summary}`, 'alert');
       else if (ev.type === 'appointment' && ev.status === 'requested' && ev.action === 'created' && can('redlist.manage')) toast(`🔔 Approval needed: ${ev.by} ${ev.summary}. See Today.`, 'alert');
@@ -335,6 +337,7 @@
       else if (ev.summary) toast(`${ev.by}: ${ev.summary}`);
     }
     if (ev.type === 'user') state.staff = null;
+    if (ev.type === 'reminder') updateRemBadge();
     if (ev.type === 'payment-options') state.pay = null;
     const v = state.view;
     if (v.live && !v.live.includes('*') && !v.live.includes(ev.type)) return;
@@ -370,6 +373,7 @@
     ['records', /^\/records(?:\/patient\/(\d+))?$/, viewRecords, 'records.read'],
     ['dashboard', /^\/visit\/(\d+)$/, viewVisit, 'appointments.read'],
     ['appointments', /^\/appointments$/, viewAppointments, 'appointments.read'],
+    ['reminders', /^\/reminders$/, viewReminders, 'patients.read'],
     ['payments', /^\/payments$/, viewPayments, 'payments.read'],
     ['claims', /^\/claims$/, viewClaims, 'claims.manage'],
     ['users', /^\/users$/, viewUsers, 'users.manage'],
@@ -390,6 +394,7 @@
     const view = state.view = {};
     if (!state.user) return renderAuth();
     ensureShell();
+    updateRemBadge();
     $('#banner').innerHTML = '';
     const p = location.hash.replace(/^#/, '') || '/dashboard';
     for (const [nav, re, fn, perm] of ROUTES) {
@@ -415,6 +420,7 @@
     today: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
     patients: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2.1.7 3.5 2.8 3.5 5.7"/>',
     records: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>',
+    bell: '<path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/>',
     calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
     payments: '<rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M2.5 10h19M6.5 15h4"/>',
     staff: '<path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6z"/><path d="m9 12 2 2 4-4"/>',
@@ -430,6 +436,7 @@
       ['patients', '#/patients', icon('patients'), 'Patients', can('patients.read')],
       ['records', '#/records', icon('records'), 'Old records', can('records.read')],
       ['appointments', '#/appointments', icon('calendar'), 'Appointments', can('appointments.read')],
+      ['reminders', '#/reminders', icon('bell'), 'Reminders<span class="nav-n hidden" id="rem-n"></span>', can('patients.read')],
       ['payments', '#/payments', icon('payments'), 'Payments', can('payments.read')],
       ['claims', '#/claims', icon('claim'), 'Insurance claims', can('claims.manage')],
       ['users', '#/users', icon('staff'), 'Staff & roles', can('users.manage')],
@@ -552,6 +559,7 @@
           <div class="n">${vipOf(a).on ? '<span class="vip-star">★</span> ' : ''}${esc(fullName(a))} ${titleTag(a)}</div>
           ${vipNote(a)}
           ${['waiting', 'in_chair', 'approval'].includes(st) ? apprNote(a) : ''}
+          ${a.return_note && ['waiting', 'in_chair'].includes(st) ? `<div class="back-note">↩ To correct: ${esc(a.return_note)}</div>` : ''}
           ${a.reason ? `<div class="small muted">${esc(a.reason)}</div>` : ''}
           ${payerTag(a)}
           ${a.allergies || a.medical_history || a.redlisted_at ? `<div class="med-pills">${redTag(a)} ${medPills(a, true)}</div>` : ''}
@@ -1235,6 +1243,7 @@
   function mayStep(from, to) {
     if (to === 'requested' || to === 'approval') return false;   // a red-listed booking starts there; approval is sent from the visit screen
     if (from === 'requested') return to === 'cancelled' || (to === 'scheduled' && can('redlist.manage')) || state.user.role === 'admin';
+    if (from === 'payment' && to === 'waiting') return false;   // sent back to correct: from the visit screen, with the reason
     if (to === 'no_show') return from === 'scheduled' || from === 'waiting';
     if (to === 'in_chair' || to === 'payment') return can('visits.write');            // dentists only
     if (to === 'done') return can('payments.write') && (from === 'payment' || state.user.role === 'admin');
@@ -1333,6 +1342,65 @@
     await load();
   }
 
+  // The dentist sends an insurance patient for approval with the treatment plan and what to charge (saved to the notes too)
+  function askApprovalSend(d, plan, billing) {
+    return new Promise((resolve) => {
+      let done = false;
+      openModal({
+        title: '🛡 Send to the secretary for insurance approval', submitLabel: 'Send for approval', wide: true,
+        body: `<p style="margin-top:0"><b>${esc(fullName(d.patient))}</b>${d.patient.insurance_provider ? ` · ${esc(d.patient.insurance_provider)}` : ''}. The secretary gets these to ask the insurer for approval.</p>
+          <div class="form-grid">
+            ${fld('plan', '📋 Treatment plan', plan, { textarea: true, placeholder: 'e.g. RCT 36 over 2 visits, then crown' })}
+            ${fld('billing', '🧾 What to charge', billing, { textarea: true, placeholder: 'e.g. RCT 36; Crown 36 (PFM); X-ray (2)' })}
+            ${fld('note', 'Note to the secretary (optional)', '', { full: true, placeholder: 'e.g. urgent, patient in pain' })}</div>
+          <p class="small muted">Both are saved to your notes for this visit as well.</p>`,
+        onSubmit: async (v) => {
+          const p = String(v.plan || '').trim(), b = String(v.billing || '').trim();
+          if (!p && !b) throw new Error('Write the treatment plan and what to charge.');
+          done = true; resolve({ plan: p, billing: b, note: String(v.note || '').trim() });
+        },
+        onClose: () => { if (!done) resolve(null); },
+      });
+    });
+  }
+
+  // Reminder to contact the patient after a while (recall, review): set by the dentist during the visit
+  const dateAfter = (n, unit) => {
+    const x = new Date(`${today()}T12:00`);
+    if (unit === 'd') x.setDate(x.getDate() + n); else x.setMonth(x.getMonth() + n);
+    return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+  };
+  const REMIND_AFTER = [['1w', '1 week', 7, 'd'], ['2w', '2 weeks', 14, 'd'], ['1m', '1 month', 1, 'm'], ['3m', '3 months', 3, 'm'], ['6m', '6 months', 6, 'm'], ['1y', '1 year', 12, 'm']];
+  function reminderModal({ patient, apptId = null, onSaved }) {
+    const form = openModal({
+      title: '⏰ Reminder for the patient', submitLabel: 'Set reminder',
+      body: `<p style="margin-top:0"><b>${esc(fullName(patient))}</b>${patient.phone ? ` · ${esc(patient.phone)}` : ''}</p>
+        <div class="lbl req">Remind after</div>
+        <div class="pay-options">${REMIND_AFTER.map(([k, l]) => `<label class="chip-radio"><input type="radio" name="after" value="${k}" required><span>${l}</span></label>`).join('')}
+          <label class="chip-radio"><input type="radio" name="after" value="date"><span>📅 Pick a date</span></label></div>
+        <div id="rm-date" class="hidden" style="margin-top:10px">${fld('due_on', 'Date', '', { type: 'date', min: today() })}</div>
+        <p class="small" id="rm-when" style="margin:8px 0 0"></p>
+        ${fld('note', 'What for', '', { placeholder: 'e.g. Review RCT 36, scaling recall, remove stitches' })}
+        <p class="small muted">It appears on the <b>Reminders</b> page for the whole team on that date, so the front desk can call the patient.</p>`,
+      onSubmit: async (v) => {
+        const opt = REMIND_AFTER.find((o) => o[0] === v.after);
+        const due_on = opt ? dateAfter(opt[2], opt[3]) : v.due_on;
+        if (!due_on) throw new Error('Choose when to remind the patient.');
+        await api('POST', '/api/reminders', { patient_id: patient.id, appointment_id: apptId, due_on, note: v.note });
+        toast(`Reminder set for ${fmtDate(due_on)}.`, 'success');
+        if (onSaved) await onSaved();
+      },
+    });
+    form.addEventListener('change', () => {
+      const v = (form.querySelector('[name=after]:checked') || {}).value;
+      $('#rm-date', form).classList.toggle('hidden', v !== 'date');
+      const opt = REMIND_AFTER.find((o) => o[0] === v);
+      const when = opt ? dateAfter(opt[2], opt[3]) : form.elements.due_on.value;
+      $('#rm-when', form).innerHTML = when ? `⏰ On <b>${fmtDate(when)}</b>` : '';
+    });
+  }
+  const remLine = (list) => list && list.length ? `<div class="rem-line">⏰ <b>Reminder${list.length > 1 ? 's' : ''}:</b> ${list.map((r) => `${fmtDate(r.due_on)}${r.note ? ` · ${esc(r.note)}` : ''}`).join('; ')}</div>` : '';
+
   // The front desk's answer to an insurance approval request: resolves to { approval_status, approval_reply } or null
   function askApprovalOutcome(d) {
     return new Promise((resolve) => {
@@ -1340,7 +1408,7 @@
       const form = openModal({
         title: '🛡 Insurance approval outcome', submitLabel: 'Send back to the dentist',
         body: `<p style="margin-top:0"><b>${esc(fullName(d.patient))}</b>${d.patient.insurance_provider ? ` · ${esc(d.patient.insurance_provider)}` : ''}</p>
-          ${d.appointment.approval_request ? `<div class="appr-note pending big" style="margin:0 0 12px"><b>The dentist asks approval for:</b> ${esc(d.appointment.approval_request)}</div>` : ''}
+          <div style="margin:0 0 12px">${apprNote({ ...d.appointment, approval_status: 'pending', approval_reply: '' }, true)}</div>
           <div class="lbl req">Outcome</div>
           <div class="pay-options appr-opts">
             <label class="chip-radio"><input type="radio" name="approval_status" value="approved" required><span>✓ Approved</span></label>
@@ -1395,6 +1463,7 @@
       const action = a.status === 'done' ? '<span class="saved-note">✓ This visit is finished.</span>'
         : n && can(n[2]) ? `<button class="btn primary" id="v-next" data-status="${n[0]}">${n[1]}</button>
           ${a.status === 'scheduled' && can('appointments.write') ? '<button class="btn" data-status="no_show" title="The patient did not come: they will be red-listed">✕ Missed</button>' : ''}
+          ${a.status === 'payment' && can('payments.write') ? '<button class="btn" data-status="waiting" title="A mistake in the notes or the cost: send the patient back to the dentist to correct it">↩ Return to dentist to correct</button>' : ''}
           ${a.status === 'in_chair' && insured(p) && can('visits.write') ? '<button class="btn" data-status="approval" title="The insurer must approve the treatment first: the secretary gets the approval and sends the patient back to you">🛡 Send to secretary for approval</button>' : ''}`
         : WAIT[a.status] ? `<span class="q-note">${WAIT[a.status]}</span>` : '';
       // earlier visits (not counting this one) and scanned paper files: tells the dentist whether there is any history to look at
@@ -1408,8 +1477,10 @@
             ${can('visits.read') && firstVisit ? '<span class="first-visit" title="No earlier visits or old records in DentoSense">✨ First visit</span>' : ''}
             ${a.reason && !can('visits.read') ? `<span>Reason: <b>${esc(a.reason)}</b></span>` : ''}</div>
           ${p.medications ? `<div class="small" style="margin-top:6px"><b>Medications:</b> ${esc(p.medications)}</div>` : ''}</div>
-        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${can('visits.read') && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${hist}${action}</div></div>
+        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${can('visits.read') && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${can('visits.write') && started() ? '<button class="btn" id="v-remind" title="Remind the team to contact this patient after a while, e.g. a recall in 6 months">⏰ Remind patient</button>' : ''}${hist}${action}</div></div>
         ${['waiting', 'in_chair', 'approval'].includes(a.status) ? apprNote(a, true) : ''}
+        ${a.return_note && ['waiting', 'in_chair'].includes(a.status) ? `<div class="back-note big">↩ <b>Sent back by the front desk to correct:</b> ${esc(a.return_note)}</div>` : ''}
+        ${remLine(d.reminders)}
         ${medAlert(p)}</div>`;
     }
 
@@ -1703,6 +1774,7 @@
         catch (x) { toast(x.message, 'error'); }
         return;
       }
+      if (e.target.closest('#v-remind')) return reminderModal({ patient: d.patient, apptId, onSaved: () => refresh(true) });
       if (e.target.closest('[data-vlimit]')) {
         const v = await askVisitLimit({ name: fullName(d.patient), provider: d.patient.insurance_provider, current_cents: d.appointment.visit_limit_cents, current_hidden: !!d.appointment.visit_limit_hidden, last_cents: d.patient.insurance_limit_cents });
         if (v === null) return;
@@ -1715,11 +1787,18 @@
       const to = b.dataset.status;
       let extra = {};
       if (to === 'approval') {
+        const nf = $('#v-notes', main), el = nf && nf.elements;
+        const out = await askApprovalSend(d, el ? el.treatment_plan.value : (d.visit && d.visit.treatment_plan) || '', el ? el.billing.value : (d.visit && d.visit.billing) || '');
+        if (!out) return;
+        if (el) { el.treatment_plan.value = out.plan; el.billing.value = out.billing; notesDirty = true; }
         if (!(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
-        const req = prompt(`Send ${fullName(d.patient)} to the secretary for insurance approval?\n\nWhat needs the insurer's approval (required), e.g. "Root canal 36 + crown":`, (d.visit && d.visit.treatment_plan) || '');
-        if (req === null) return;
-        if (!req.trim()) { toast("Write what needs the insurer's approval.", 'error'); return; }
-        extra = { approval_request: req.trim() };
+        extra = { approval_request: out.note };
+      }
+      if (to === 'waiting' && d.appointment.status === 'payment') {
+        const why = prompt(`Return ${fullName(d.patient)} to the dentist to correct a mistake?\n\nWhat needs correcting (required), e.g. "wrong tooth in treatment done", "cost entered twice":`, '');
+        if (why === null) return;
+        if (!why.trim()) { toast('Write what needs correcting.', 'error'); return; }
+        extra = { return_note: why.trim() };
       }
       if (to === 'waiting' && d.appointment.status === 'approval') {
         const out = await askApprovalOutcome(d);
@@ -1746,6 +1825,7 @@
       try {
         await api('PUT', `/api/appointments/${apptId}`, { status: b.dataset.status, ...extra });
         if (to === 'approval') toast('Sent to the secretary for insurance approval. You will be alerted when the patient is sent back.', 'success');
+        if (extra.return_note) toast('Sent back to the dentist to correct. They have been alerted.', 'success');
         if (extra.approval_status) toast('Sent back to the dentist with the outcome. They have been alerted.', 'success');
         if (to === 'payment') toast('Sent to the front desk for payment.', 'success');
         if (to === 'done') toast('Visit ended. Everything is saved in the patient record.', 'success');
@@ -1755,7 +1835,7 @@
 
     [staff] = await Promise.all([getStaff(), can('payments.read') ? getPaySettings() : null]);
     await refresh(false);
-    view.live = ['appointment', 'visit', 'payment', 'charge', 'image', 'patient', 'payment-options'];
+    view.live = ['appointment', 'visit', 'payment', 'charge', 'image', 'patient', 'payment-options', 'reminder'];
     view.filter = (ev) => ev.type === 'payment-options' || ev.id === apptId || ev.patient_id === (d && d.patient.id);
     view.handlesDirty = true;   // refresh payments/photos even while the dentist is typing notes
     view.refresh = () => refresh(false);
@@ -2077,6 +2157,63 @@
       });
     });
     view.live = ['charge', 'patient'];
+    view.refresh = load;
+    await load();
+  }
+
+  // ------------------------------------------------------------------ reminders (every role)
+  // How many reminders are due today or overdue, as a badge on the menu
+  function updateRemBadge() {
+    if (!can('patients.read')) return;
+    api('GET', '/api/reminders/due-count').then((r) => {
+      const b = $('#rem-n'); if (!b) return;
+      b.textContent = r.due; b.classList.toggle('hidden', !r.due);
+    }).catch(() => { });
+  }
+  async function viewReminders(main, m, view) {
+    let status = state.remTab || 'due'; let data = null;
+    const mayDone = can('appointments.write') || can('visits.write');
+    main.innerHTML = `<div class="page-head"><div><h1>Reminders</h1><div class="muted">Patients to contact, set by the dentist during a visit (recalls, reviews). Mark a reminder <b>done</b> once the patient has been contacted.</div></div></div>
+      <div class="tabs" id="rm-tabs"></div><div id="rm-body"></div>`;
+    const LABEL = { due: 'Due now', upcoming: 'Upcoming', done: 'Done' };
+    const dayDiff = (dt) => Math.round((new Date(`${dt}T00:00`) - new Date(`${today()}T00:00`)) / 864e5);
+    const whenTxt = (r) => { const n = dayDiff(r.due_on); return n === 0 ? '<span class="rem-today">Today</span>' : n < 0 ? `<span class="owe-text">${-n} day${n === -1 ? '' : 's'} overdue</span>` : `in ${n} day${n === 1 ? '' : 's'}`; };
+    async function load() {
+      data = await api('GET', `/api/reminders?status=${status}`);
+      const c = data.counts;
+      $('#rm-tabs', main).innerHTML = Object.entries(LABEL).map(([k, l]) => `<a href="javascript:void 0" data-tab="${k}" class="${k === status ? 'active' : ''}">${l}${c[k] ? ` (${c[k]})` : ''}</a>`).join('');
+      const list = data.reminders;
+      $('#rm-body', main).innerHTML = `<div class="card">${list.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th><th>Patient</th><th>For</th><th class="hide-sm">Set by</th>
+        <th>${status === 'done' ? 'Done' : ''}</th></tr></thead><tbody>
+        ${list.map((r) => `<tr><td class="nowrap"><b>${fmtDate(r.due_on)}</b>${status !== 'done' ? `<div class="small">${whenTxt(r)}</div>` : ''}</td>
+          <td><a href="#/patients/${r.patient_id}"><b>${esc(fullName(r))}</b></a> ${titleTag(r)} <span class="small muted nowrap">${esc(r.file_no)}</span>
+            ${r.phone ? `<div class="small"><a class="tel" href="tel:${esc(r.phone.replace(/[^\d+]/g, ''))}">☎ ${esc(r.phone)}</a>${r.alt_phone ? ` <span class="muted">· ${esc(r.alt_phone)}</span>` : ''}</div>` : '<div class="small muted">No phone number</div>'}</td>
+          <td>${esc(r.note || '—')}</td>
+          <td class="hide-sm small">${esc(r.created_by_name || '—')}${r.visit_at ? `<div class="muted">visit of ${fmtDate(r.visit_at.slice(0, 10))}</div>` : ''}</td>
+          <td class="nowrap">${status === 'done' ? `<span class="small">${fmtDateTime(r.done_at)}${r.done_by_name ? ` · ${esc(r.done_by_name)}` : ''}</span>${r.done_note ? `<div class="small muted">${esc(r.done_note)}</div>` : ''}
+              ${mayDone ? ` <button class="link-btn" data-rundo="${r.id}">undo</button>` : ''}`
+            : `${mayDone ? `<button class="btn sm primary" data-rdone="${r.id}">✓ Done</button>` : ''}
+              ${can('appointments.write') ? ` <button class="btn sm" data-rbook="${r.id}">📅 Book</button>` : ''}`}
+            ${state.user.role === 'admin' || r.created_by === state.user.id ? ` <button class="btn sm danger" data-rdel="${r.id}" title="Delete this reminder">✕</button>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>` : `<div class="empty">${status === 'due' ? 'No reminders due. 🎉' : status === 'upcoming' ? 'No upcoming reminders.' : 'Nothing done yet.'}</div>`}</div>`;
+    }
+    main.addEventListener('click', async (e) => {
+      const t = e.target.closest('[data-tab]');
+      if (t) { status = state.remTab = t.dataset.tab; return load().catch((x) => toast(x.message, 'error')); }
+      const pick = (attr) => { const b = e.target.closest(`[${attr}]`); return b && data.reminders.find((r) => r.id === Number(b.getAttribute(attr))); };
+      const dn = pick('data-rdone'), un = pick('data-rundo'), bk = pick('data-rbook'), dl = pick('data-rdel');
+      try {
+        if (dn) openModal({
+          title: 'Reminder done', submitLabel: 'Mark as done',
+          body: `<p style="margin-top:0">${esc(fullName(dn))}${dn.note ? `: ${esc(dn.note)}` : ''}</p>${fld('note', 'Outcome (optional)', '', { placeholder: 'e.g. Called, booked for 12 Jan; no answer, sent SMS' })}`,
+          onSubmit: async (v) => { await api('POST', `/api/reminders/${dn.id}/done`, { note: v.note }); toast('Marked as done.', 'success'); await load(); updateRemBadge(); },
+        });
+        if (un) { await api('POST', `/api/reminders/${un.id}/done`, { undo: true }); toast('Reminder reopened.'); await load(); updateRemBadge(); }
+        if (bk) appointmentModal({ patient: { id: bk.patient_id, first_name: bk.first_name, last_name: bk.last_name, file_no: bk.file_no }, onSaved: async () => { toast('Booked. Mark the reminder done when finished.'); } });
+        if (dl && confirm(`Delete the reminder for ${fullName(dl)} (${fmtDate(dl.due_on)})?`)) { await api('DELETE', `/api/reminders/${dl.id}`); toast('Reminder deleted.'); await load(); updateRemBadge(); }
+      } catch (x) { toast(x.message, 'error'); }
+    });
+    view.live = ['reminder', 'patient'];
     view.refresh = load;
     await load();
   }
