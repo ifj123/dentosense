@@ -1589,7 +1589,7 @@ route('POST', '/api/claims/:id/reject', 'claims.manage', async (ctx) => {
 });
 
 // ---------------------------------------------------------------------------
-// API: reminders to contact a patient (e.g. "recall in 6 months"). The dentist sets them during a visit;
+// API: reminders to contact a patient (e.g. "recall in 6 months"). The dentist (during a visit) or the front desk sets them;
 // everyone sees them on the Reminders page, and the front desk (or a dentist) marks them done once the patient is contacted.
 // ---------------------------------------------------------------------------
 const REMINDER_SELECT = `SELECT r.*, p.first_name, p.last_name, p.file_no, p.phone, p.alt_phone, p.payer_type, p.title AS patient_title, p.vip AS patient_vip,
@@ -1609,7 +1609,7 @@ route('GET', '/api/reminders', 'patients.read', (ctx) => {
 });
 route('GET', '/api/reminders/due-count', 'patients.read', () => ({ due: remindersDue() }));
 route('POST', '/api/reminders', 'patients.read', async (ctx) => {
-  if (!can(ctx.user, 'visits.write') && ctx.user.role !== 'admin') throw new HttpError(403, 'The dentist sets reminders during the visit.');
+  if (!can(ctx.user, 'visits.write') && !can(ctx.user, 'appointments.write') && ctx.user.role !== 'admin') throw new HttpError(403, 'You cannot set reminders.');   // dentists and the front desk
   const b = await ctx.body();
   const pid = intId(b.patient_id); getPatient(pid);
   const apptId = b.appointment_id ? intId(b.appointment_id) : null;
@@ -1646,7 +1646,7 @@ route('DELETE', '/api/reminders/:id', 'patients.read', (ctx) => {
   const id = intId(ctx.params.id);
   const r = get(`SELECT * FROM reminders WHERE id = ?`, id);
   if (!r) throw new HttpError(404, 'Reminder not found.');
-  if (ctx.user.role !== 'admin' && r.created_by !== ctx.user.id) throw new HttpError(403, 'Only the dentist who set this reminder (or an administrator) can delete it.');
+  if (ctx.user.role !== 'admin' && r.created_by !== ctx.user.id) throw new HttpError(403, 'Only the person who set this reminder (or an administrator) can delete it.');
   run(`DELETE FROM reminders WHERE id = ?`, id);
   const summary = `deleted a reminder for ${patientName(r.patient_id)} (${r.due_on})`;
   audit(ctx.user, 'reminder.delete', 'patient', r.patient_id, summary);

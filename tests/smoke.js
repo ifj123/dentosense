@@ -386,7 +386,10 @@ async function main() {
       assert.equal((await dent('PUT', `/api/appointments/${ap}`, { status: 'approval', approval_request: 'x' })).status, 400, 'cash patients are not sent for approval');
       // reminders: the dentist sets one during the visit; everyone sees them; the desk marks them done
       const tom = new Date(Date.now() + 864e5); const ymd = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
-      assert.equal((await sec('POST', '/api/reminders', { patient_id: ip.id, due_on: ymd(tom) })).status, 403, 'the dentist sets reminders');
+      const rs = (await sec('POST', '/api/reminders', { patient_id: ip.id, due_on: ymd(tom), note: 'Desk recall' })).data;
+      assert.ok(rs.id, 'the front desk sets reminders too');
+      assert.equal((await dent('DELETE', `/api/reminders/${rs.id}`)).status, 403, 'not someone else\'s');
+      assert.equal((await sec('DELETE', `/api/reminders/${rs.id}`)).status, 200, 'the secretary deletes their own');
       assert.equal((await dent('POST', '/api/reminders', { patient_id: ip.id, appointment_id: ia, due_on: '2020-01-01' })).status, 400, 'not in the past');
       const rm1 = (await dent('POST', '/api/reminders', { patient_id: ip.id, appointment_id: ia, due_on: ymd(tom), note: 'Review RCT 36' })).data;
       assert.ok(rm1.id); assert.equal(rm1.note, 'Review RCT 36');

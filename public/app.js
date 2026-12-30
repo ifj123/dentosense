@@ -746,12 +746,14 @@
           ${p.account && p.account.balance_cents > 0 ? `<span class="owe-chip">Balance due: ${fmtMoney(p.account.balance_cents)}</span>` : ''}</div></div>
         <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap">
           ${can('appointments.write') ? `<button class="btn primary" id="p-checkin">Check in now</button><button class="btn" id="p-book">Book appointment</button>` : ''}
+          ${canRemind() ? '<button class="btn" id="p-remind" title="Remind the team to contact this patient later, e.g. a recall">⏰ Reminder</button>' : ''}
           ${can('records.read') && p.record_count ? `<a class="btn" href="#/records/patient/${id}">🗂 Old records (${p.record_count})</a>` : ''}
         </div></div>
         ${redBanner(p)}${medAlert(p)}</div>`;
       const ci = $('#p-checkin', main), bk = $('#p-book', main);
       if (ci) ci.onclick = () => appointmentModal({ patient: p, checkIn: true, onSaved: refresh });
       if (bk) bk.onclick = () => appointmentModal({ patient: p, onSaved: refresh });
+      const rmb = $('#p-remind', main); if (rmb) rmb.onclick = () => reminderModal({ patient: p });
       const cimg = $('#cnt-images', main); if (cimg) cimg.textContent = p.image_count ? ` (${p.image_count})` : '';
     }
 
@@ -1371,10 +1373,13 @@
     return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
   };
   const REMIND_AFTER = [['1w', '1 week', 7, 'd'], ['2w', '2 weeks', 14, 'd'], ['1m', '1 month', 1, 'm'], ['3m', '3 months', 3, 'm'], ['6m', '6 months', 6, 'm'], ['1y', '1 year', 12, 'm']];
-  function reminderModal({ patient, apptId = null, onSaved }) {
+  function reminderModal({ patient = null, apptId = null, onSaved }) {
+    let who = patient;
     const form = openModal({
       title: '⏰ Reminder for the patient', submitLabel: 'Set reminder',
-      body: `<p style="margin-top:0"><b>${esc(fullName(patient))}</b>${patient.phone ? ` · ${esc(patient.phone)}` : ''}</p>
+      body: `${patient ? `<p style="margin-top:0"><b>${esc(fullName(patient))}</b>${patient.phone ? ` · ${esc(patient.phone)}` : ''}</p>`
+        : `<label class="field" style="margin-bottom:10px"><span class="req">Patient</span><input id="rm-q" type="search" placeholder="Type name, phone or file number…" autocomplete="off"></label>
+           <div id="rm-picked"></div><div id="rm-res" class="picker-results hidden"></div>`}
         <div class="lbl req">Remind after</div>
         <div class="pay-options">${REMIND_AFTER.map(([k, l]) => `<label class="chip-radio"><input type="radio" name="after" value="${k}" required><span>${l}</span></label>`).join('')}
           <label class="chip-radio"><input type="radio" name="after" value="date"><span>📅 Pick a date</span></label></div>
@@ -1385,8 +1390,9 @@
       onSubmit: async (v) => {
         const opt = REMIND_AFTER.find((o) => o[0] === v.after);
         const due_on = opt ? dateAfter(opt[2], opt[3]) : v.due_on;
+        if (!who) throw new Error('Choose the patient first.');
         if (!due_on) throw new Error('Choose when to remind the patient.');
-        await api('POST', '/api/reminders', { patient_id: patient.id, appointment_id: apptId, due_on, note: v.note });
+        await api('POST', '/api/reminders', { patient_id: who.id, appointment_id: apptId, due_on, note: v.note });
         toast(`Reminder set for ${fmtDate(due_on)}.`, 'success');
         if (onSaved) await onSaved();
       },
@@ -1398,7 +1404,26 @@
       const when = opt ? dateAfter(opt[2], opt[3]) : form.elements.due_on.value;
       $('#rm-when', form).innerHTML = when ? `⏰ On <b>${fmtDate(when)}</b>` : '';
     });
+    if (patient) return;
+    const q = $('#rm-q', form), res = $('#rm-res', form);
+    let found = [];
+    q.addEventListener('input', debounce(async () => {
+      const term = q.value.trim();
+      if (!term) { res.classList.add('hidden'); return; }
+      try {
+        found = await api('GET', `/api/patients?q=${encodeURIComponent(term)}&limit=15`);
+        res.classList.remove('hidden');
+        res.innerHTML = found.map((p) => `<button type="button" data-pid="${p.id}"><b>${esc(fullName(p))}</b> <span class="small muted">${esc(p.file_no)} · ${esc(p.phone || 'no phone')}</span></button>`).join('') || '<div class="small muted" style="padding:8px">No match.</div>';
+      } catch (x) { toast(x.message, 'error'); }
+    }, 200));
+    res.onclick = (e) => {
+      const b = e.target.closest('[data-pid]'); if (!b) return;
+      who = found.find((p) => p.id === Number(b.dataset.pid));
+      $('#rm-picked', form).innerHTML = `<div class="picked" style="margin:0 0 10px"><span><b>${esc(fullName(who))}</b> <span class="small muted">${esc(who.file_no)}${who.phone ? ` · ${esc(who.phone)}` : ''}</span></span><span class="small">✓ selected</span></div>`;
+      res.classList.add('hidden'); q.value = '';
+    };
   }
+  const canRemind = () => can('visits.write') || can('appointments.write') || state.user.role === 'admin';
   const remLine = (list) => list && list.length ? `<div class="rem-line">⏰ <b>Reminder${list.length > 1 ? 's' : ''}:</b> ${list.map((r) => `${fmtDate(r.due_on)}${r.note ? ` · ${esc(r.note)}` : ''}`).join('; ')}</div>` : '';
 
   // The front desk's answer to an insurance approval request: resolves to { approval_status, approval_reply } or null
@@ -1477,7 +1502,7 @@
             ${can('visits.read') && firstVisit ? '<span class="first-visit" title="No earlier visits or old records in DentoSense">✨ First visit</span>' : ''}
             ${a.reason && !can('visits.read') ? `<span>Reason: <b>${esc(a.reason)}</b></span>` : ''}</div>
           ${p.medications ? `<div class="small" style="margin-top:6px"><b>Medications:</b> ${esc(p.medications)}</div>` : ''}</div>
-        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${can('visits.read') && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${can('visits.write') && started() ? '<button class="btn" id="v-remind" title="Remind the team to contact this patient after a while, e.g. a recall in 6 months">⏰ Remind patient</button>' : ''}${hist}${action}</div></div>
+        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${can('visits.read') && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${(can('visits.write') ? started() : canRemind()) ? '<button class="btn" id="v-remind" title="Remind the team to contact this patient after a while, e.g. a recall in 6 months">⏰ Remind patient</button>' : ''}${hist}${action}</div></div>
         ${['waiting', 'in_chair', 'approval'].includes(a.status) ? apprNote(a, true) : ''}
         ${a.return_note && ['waiting', 'in_chair'].includes(a.status) ? `<div class="back-note big">↩ <b>Sent back by the front desk to correct:</b> ${esc(a.return_note)}</div>` : ''}
         ${remLine(d.reminders)}
@@ -1491,7 +1516,7 @@
       const ro = !can('visits.write') || !inChair();
       const dflt = v.dentist_id ?? d.appointment.dentist_id ?? (state.user.role === 'dentist' ? state.user.id : '');
       const p = d.patient;
-      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · ${esc(p.insurance_provider)}` : ''} · ${d.appointment.visit_limit_hidden ? 'insurance limit for this visit <b>Hidden</b> <span class="muted">(not disclosed by the insurer)</span>' : d.appointment.visit_limit_cents ? `insurance limit for this visit <b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : `<span class="muted">insurance limit for this visit not entered${p.insurance_limit_cents ? ` (last recorded ${fmtMoney(p.insurance_limit_cents)})` : ''}</span>`}</div>` : '';
+      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · <b>${esc(p.insurance_provider)}</b>` : ''}${p.insurance_number ? ` <span class="muted">(member no. ${esc(p.insurance_number)})</span>` : ''} · ${d.appointment.visit_limit_hidden ? 'insurance limit for this visit <b>Hidden</b> <span class="muted">(not disclosed by the insurer)</span>' : d.appointment.visit_limit_cents ? `insurance limit for this visit <b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : `<span class="muted">insurance limit for this visit not entered${p.insurance_limit_cents ? ` (last recorded ${fmtMoney(p.insurance_limit_cents)})` : ''}</span>`}</div>` : '';
       el.innerHTML = `<form class="card" id="v-notes"><div class="card-head"><h2>Doctor's notes</h2>
           <span class="saved-note" id="v-saved">${v.updated_at && v.updated_at !== v.created_at ? `Saved ${fmtDateTime(v.updated_at)}` : ''}</span></div>
         ${limitLine}
@@ -1565,7 +1590,7 @@
             : d.bill && d.bill.status && !d.charges.length ? `<span class="badge done">${BILL_LABEL[d.bill.status]}</span>`
             : !acc.charged_cents && acc.insurance_pending_cents ? '<span class="badge payment">Insurance claim</span>' : `<span class="badge waiting">${ins ? 'Amount not entered' : 'Not paid yet'}</span>`}</div>
           ${acctHtml(d.account, d.patient)}
-          ${ins ? `<div class="ins-limit">🛡 Insurance limit for this visit: ${d.appointment.visit_limit_hidden ? '<b>Hidden</b> <span class="muted">(not disclosed)</span>' : d.appointment.visit_limit_cents ? `<b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : '<span class="muted">not entered</span>'}
+          ${ins ? `<div class="ins-limit">🛡 <b>${esc(d.patient.insurance_provider || 'Insurance')}</b>${d.patient.insurance_number ? ` <span class="muted">(member no. ${esc(d.patient.insurance_number)})</span>` : ''} · Insurance limit for this visit: ${d.appointment.visit_limit_hidden ? '<b>Hidden</b> <span class="muted">(not disclosed)</span>' : d.appointment.visit_limit_cents ? `<b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : '<span class="muted">not entered</span>'}
             ${can('appointments.write') && d.appointment.status !== 'done' ? ` <button type="button" class="link-btn" data-vlimit>${d.appointment.visit_limit_cents || d.appointment.visit_limit_hidden ? 'change' : 'enter'}</button>` : ''}</div>` : ''}
           ${!can('visits.read') ? treatBox() : ''}
           <div class="sub-h">${ins ? 'Insurance to be billed' : 'Treatment cost'}</div>
@@ -2173,7 +2198,8 @@
   async function viewReminders(main, m, view) {
     let status = state.remTab || 'due'; let data = null;
     const mayDone = can('appointments.write') || can('visits.write');
-    main.innerHTML = `<div class="page-head"><div><h1>Reminders</h1><div class="muted">Patients to contact, set by the dentist during a visit (recalls, reviews). Mark a reminder <b>done</b> once the patient has been contacted.</div></div></div>
+    main.innerHTML = `<div class="page-head"><div><h1>Reminders</h1><div class="muted">Patients to contact (recalls, reviews), set by the dentist or the front desk. Mark a reminder <b>done</b> once the patient has been contacted.</div></div>
+      ${canRemind() ? '<button class="btn primary" id="rm-new">+ New reminder</button>' : ''}</div>
       <div class="tabs" id="rm-tabs"></div><div id="rm-body"></div>`;
     const LABEL = { due: 'Due now', upcoming: 'Upcoming', done: 'Done' };
     const dayDiff = (dt) => Math.round((new Date(`${dt}T00:00`) - new Date(`${today()}T00:00`)) / 864e5);
@@ -2200,6 +2226,7 @@
     main.addEventListener('click', async (e) => {
       const t = e.target.closest('[data-tab]');
       if (t) { status = state.remTab = t.dataset.tab; return load().catch((x) => toast(x.message, 'error')); }
+      if (e.target.closest('#rm-new')) return reminderModal({ onSaved: load });
       const pick = (attr) => { const b = e.target.closest(`[${attr}]`); return b && data.reminders.find((r) => r.id === Number(b.getAttribute(attr))); };
       const dn = pick('data-rdone'), un = pick('data-rundo'), bk = pick('data-rbook'), dl = pick('data-rdel');
       try {
