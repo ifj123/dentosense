@@ -601,3 +601,27 @@ a.qcard.vip:hover { box-shadow: 0 6px 18px rgba(201,151,28,.28); }
 /* patient sent back from the front desk to the dentist to correct a mistake */
 .back-note { font-size: .8rem; color: #7c2d12; background: #fff1e6; border: 1px solid #fdba74; border-radius: 8px; padding: 5px 8px; margin: 4px 0; }
 .back-note.big { font-size: .88rem; padding: 8px 12px; margin: 10px 0 0; }
+
+/* Image editor (draw, crop, rotate, brightness) */
+.img-editor { position: fixed; inset: 0; z-index: 62; background: #0b1418; color: #fff; display: grid; grid-template-rows: auto 1fr auto; }
+.img-editor .ie-top { display: flex; flex-wrap: wrap; gap: 8px 14px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.12); align-items: center; }
+.img-editor .ie-group { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.img-editor .btn { background: rgba(255,255,255,.1); color: #fff; border-color: rgba(255,255,255,.22); }
+.img-editor .btn.active { background: #0d7c72; border-color: #19a596; }
+.img-editor .btn.primary { background: #0d7c72; border-color: #19a596; }
+.img-editor .btn:disabled { opacity: .4; }
+.img-editor select { width: auto; background: #1b2a30; color: #fff; border: 1px solid rgba(255,255,255,.22); border-radius: 6px; padding: 4px 6px; }
+.img-editor label { display: flex; align-items: center; gap: 4px; font-size: .9rem; }
+.img-editor input[type=range] { width: 96px; }
+.img-editor .ie-col { width: 24px; height: 24px; border-radius: 50%; border: 2px solid rgba(255,255,255,.35); cursor: pointer; padding: 0; }
+.img-editor .ie-col.active { border-color: #fff; box-shadow: 0 0 0 2px #19a596; }
+.img-editor .ie-stage { display: grid; place-items: center; overflow: hidden; position: relative; padding: 10px; min-height: 0; }
+.img-editor canvas { max-width: 100%; max-height: 100%; touch-action: none; cursor: crosshair; background: #000; box-shadow: 0 0 0 1px rgba(255,255,255,.15); }
+.img-editor #ie-crop { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); }
+.img-editor .ie-foot { display: flex; gap: 8px; align-items: center; padding: 10px 14px; border-top: 1px solid rgba(255,255,255,.12); color: #cfe3e6; }
+.gallery-bar .btns .btn.hidden { display: none; }
+@media (max-width: 700px) {
+  .img-editor .ie-top { padding: 8px; gap: 6px 10px; }
+  .img-editor input[type=range] { width: 70px; }
+}
+.badge.paymaster { background: #fdf0d8; color: #8a5a00; }

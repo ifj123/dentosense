@@ -18,12 +18,13 @@
   };
   const can = (p) => state.perms.includes('*') || state.perms.includes(p);
 
-  const ROLE_LABEL = { admin: 'Administrator', dentist: 'Dentist', secretary: 'Secretary', assistant: 'Assistant' };
+  const ROLE_LABEL = { admin: 'Administrator', dentist: 'Dentist', secretary: 'Secretary', assistant: 'Assistant', paymaster: 'Payment master' };
   const ROLE_INFO = {
     admin: 'Runs the clinic: staff accounts, patients, appointments, treatment costs & payments (incl. corrections and options), old paper records, activity log, backups. Can read clinical notes but not write them, and is not a dentist.',
-    dentist: "Patients, clinical visit notes, doctor's notes, images (incl. deleting), view old records, set treatment costs for cash / other patients, view payments, appointments.",
-    secretary: "Register/edit patients, appointments & check-in, record amounts paid, set treatment costs for insurance patients. No photos, clinical notes, doctor's notes or old records.",
+    dentist: "Patients (incl. deleting), clinical visit notes, doctor's notes, images (incl. deleting), view old records, set treatment costs for cash / other patients, view payments, appointments.",
+    secretary: "Register/edit patients, print visit reports, appointments & check-in, record amounts paid, set treatment costs for insurance patients. View photos and X-rays and the dentist's next-appointment note. No clinical notes, doctor's notes or old records.",
     assistant: "View patients, visit notes, doctor's notes and old records, upload images, view appointments.",
+    paymaster: 'One built-in account (username paymaster) with a fixed password that nobody, not even the administrator, can see, reset or change. The only one who corrects payment amounts, removes payments and adds payments for any patient.',
   };
   const STATUS_LABEL = { requested: 'Awaiting approval', scheduled: 'Scheduled', waiting: 'Waiting', in_chair: 'In chair', approval: 'Insurance approval', payment: 'Payment', done: 'Done', cancelled: 'Cancelled', no_show: 'Missed' };
   const IMAGE_CATEGORIES = ['Intraoral photo', 'Extraoral photo', 'X-ray (periapical)', 'X-ray (bitewing)', 'OPG / Panoramic', 'CBCT', 'Document / Form', 'Other'];
@@ -82,25 +83,53 @@
           <span class="small muted">Enter how much the insurance covers for this visit. The dentist sees it during the visit.</span></p>
           <label class="field"><span class="req">Insurance limit</span><input name="limit" inputmode="decimal" placeholder="e.g. 50000"
             value="${pre && !current_hidden ? (pre / 100).toFixed(2) : ''}" ${current_hidden ? 'disabled' : ''}></label>
-          <label class="limit-hidden"><input type="checkbox" name="limit_hidden" ${current_hidden ? 'checked' : ''}> 🙈 <b>Hidden</b> <span class="small muted">· the insurer doesn't disclose the limit</span></label>
+          <label class="limit-hidden"><input type="checkbox" name="limit_hidden" ${current_hidden === 1 || current_hidden === true ? 'checked' : ''}> 🙈 <b>Hidden</b> <span class="small muted">· the insurer doesn't disclose the limit</span></label>
+          <label class="limit-hidden"><input type="checkbox" name="limit_billed" ${current_hidden === 2 ? 'checked' : ''}> 🧾 <b>Already billed</b> <span class="small muted">· this treatment was already billed to the insurer</span></label>
           ${last_cents && !current_cents ? `<p class="small muted" style="margin:6px 0 0">Filled in from the last limit recorded (${fmtMoney(last_cents)}). Change it if the limit is different now.</p>` : ''}
           <p class="form-error" style="margin:6px 0 0"></p></div>
         <footer class="choose-btns"><button type="button" class="btn ghost" data-x>Go back</button><button class="btn primary">Save &amp; continue</button></footer></form>`;
       document.body.appendChild(wrap);
-      const form = wrap.querySelector('form'), inp = form.elements.limit, hid = form.elements.limit_hidden;
-      hid.onchange = () => { inp.disabled = hid.checked; form.querySelector('.form-error').textContent = ''; if (!hid.checked) inp.focus(); };
+      const form = wrap.querySelector('form'), inp = form.elements.limit, hid = form.elements.limit_hidden, billed = form.elements.limit_billed;
+      const tick = (me, other) => () => {   // Hidden and Already billed exclude each other; either one replaces the amount
+        if (me.checked) other.checked = false;
+        inp.disabled = hid.checked || billed.checked; form.querySelector('.form-error').textContent = '';
+        if (!inp.disabled) inp.focus();
+      };
+      hid.onchange = tick(hid, billed); billed.onchange = tick(billed, hid);
       setTimeout(() => { inp.focus(); inp.select(); }, 30);
       wrap.querySelector('[data-x]').onclick = () => { wrap.remove(); resolve(null); };
       form.onsubmit = (e) => {
         e.preventDefault();
         if (hid.checked) { wrap.remove(); resolve('hidden'); return; }
+        if (billed.checked) { wrap.remove(); resolve('already_billed'); return; }
         const v = inp.value.trim();
-        if (!(Number(v.replace(/[, ]/g, '')) > 0)) { form.querySelector('.form-error').textContent = 'Enter an amount, e.g. 50000, or tick "Hidden".'; return; }
+        if (!(Number(v.replace(/[, ]/g, '')) > 0)) { form.querySelector('.form-error').textContent = 'Enter an amount, e.g. 50000, or tick "Hidden" or "Already billed".'; return; }
         wrap.remove(); resolve(v);
       };
     });
   }
 
+  // Any "Insurance provider" box suggests the insurers already in use (one spelling each), so "AAR" isn't typed as "aar"
+  document.addEventListener('focusin', async (e) => {
+    const inp = e.target;
+    if (!(inp instanceof HTMLInputElement) || inp.name !== 'insurance_provider' || !state.user) return;
+    let dl = document.getElementById('insurer-list');
+    if (!dl) { dl = document.createElement('datalist'); dl.id = 'insurer-list'; document.body.appendChild(dl); }
+    inp.setAttribute('list', 'insurer-list'); inp.autocomplete = 'off';
+    try { dl.innerHTML = (await api('GET', '/api/insurers')).map((n) => `<option value="${esc(n)}">`).join(''); } catch { }
+  });
+
+  // Payment forms: typing 0 (nothing paid) shows a required "Why nothing was paid" box.
+  const ZERO_WHY = '<label class="field full zero-why hidden"><span class="req">Why nothing was paid</span><input name="zero_reason" maxlength="200" placeholder="e.g. Will pay next visit, treatment free of charge"></label>';
+  function zeroPayWire(form, alreadyZero = false) {
+    const amt = form.querySelector('[name=amount]'), box = form.querySelector('.zero-why');
+    if (!amt || !box) return;
+    const sync = () => {
+      const zero = /^\s*0+(\.0{1,2})?\s*$/.test(amt.value) && !alreadyZero;
+      box.classList.toggle('hidden', !zero); box.querySelector('input').required = zero;
+    };
+    amt.addEventListener('input', sync); sync();
+  }
   // Sends one file as the raw request body; its details go in X-… headers (values URI-encoded)
   function uploadFile(url, file, headers, onProgress) {
     return new Promise((resolve, reject) => {
@@ -235,7 +264,7 @@
   const APPROVAL_OUT = { pending: ['⏳', 'Waiting for the insurer'], approved: ['✓', 'Approved'], denied: ['✕', 'Denied'], later: ['📅', 'Approval to be done another day'] };
   const apprNote = (a, big) => {
     if (!a || !a.approval_status || !APPROVAL_OUT[a.approval_status]) return '';
-    const [ic, lbl] = APPROVAL_OUT[a.approval_status];
+    const [ic, lbl] = a.approval_status === 'pending' && a.approval_mode === 'later' ? ['📅', 'Approval another day: the secretary requests it'] : APPROVAL_OUT[a.approval_status];
     return `<div class="appr-note ${a.approval_status}${big ? ' big' : ''}"><b>🛡 ${ic} ${lbl}</b>${a.approval_reply ? `: ${esc(a.approval_reply)}` : ''}
       ${a.approval_plan ? `<div class="appr-req">📋 Treatment plan: ${esc(a.approval_plan)}</div>` : ''}
       ${a.approval_billing ? `<div class="appr-req">🧾 What to charge: ${esc(a.approval_billing)}</div>` : ''}
@@ -253,14 +282,14 @@
   const costWho = (p) => (insured(p) ? 'the secretary enters the cost (insurance patient)' : 'the dentist enters the cost');
   // A cost line: billed to the patient, or an insurance claim (waiting / cleared / rejected -> patient pays)
   function claimTag(c) {
-    if (c.billed_to === 'insurance') return `<span class="claim claim-${c.claim_status}">🛡 ${esc(c.insurer || 'Insurance')} · ${c.claim_status === 'cleared' ? `cleared ${fmtDate(c.cleared_on)}` : 'waiting for insurer'}</span>`;
+    if (c.billed_to === 'insurance') return `<span class="claim claim-${c.claim_status}">🛡 ${esc(c.insurer || 'Insurance')} · ${c.claim_status === 'cleared' ? `<b>Already paid</b> ${fmtDate(c.cleared_on)}` : '<b>Already billed</b>'}</span>`;
     if (c.claim_status === 'rejected') return `<span class="claim claim-rejected">🛡 ${esc(c.insurer || 'Insurance')} rejected · patient pays</span>`;
     return '';
   }
   const costText = (c) => `<b>${fmtMoney(c.amount_cents)}</b> · ${esc(c.description)}${c.claim_ref ? ` <span class="small muted">· claim ${esc(c.claim_ref)}</span>` : ''} ${claimTag(c)}`;
   // Treatment cost / paid / balance remaining for a patient (payments can be made in parts)
   function acctHtml(a, p) {
-    const insLine = a && (a.insurance_pending_cents || a.insurance_cleared_cents) ? `<div class="acct-ins">🛡 Insurance: ${a.insurance_pending_cents ? `<b>${fmtMoney(a.insurance_pending_cents)}</b> waiting to be cleared` : ''}${a.insurance_pending_cents && a.insurance_cleared_cents ? ' · ' : ''}${a.insurance_cleared_cents ? `${fmtMoney(a.insurance_cleared_cents)} cleared` : ''}</div>` : '';
+    const insLine = a && (a.insurance_pending_cents || a.insurance_cleared_cents) ? `<div class="acct-ins">🛡 Insurance: ${a.insurance_pending_cents ? `<b>${fmtMoney(a.insurance_pending_cents)}</b> already billed` : ''}${a.insurance_pending_cents && a.insurance_cleared_cents ? ' · ' : ''}${a.insurance_cleared_cents ? `${fmtMoney(a.insurance_cleared_cents)} already paid` : ''}</div>` : '';
     return acctCore(a, p) + insLine;
   }
   function acctCore(a, p) {
@@ -547,7 +576,7 @@
         in_chair: ['payment', '↩ Return to secretary', 'visits.write'], approval: ['open', '🛡 Approval outcome', 'payments.write'], payment: ['open', 'Take payment & end visit', 'payments.write'] };
       const waitNote = { waiting: 'Waiting for the dentist', in_chair: 'With the dentist', approval: 'At the front desk for insurance approval', payment: 'At the front desk for payment' };
       const act = (a, st) => {
-        const n = next[st];
+        const n = st === 'approval' && a.approval_mode === 'later' ? ['open', '📅 Approval another day · end visit', 'payments.write'] : next[st];
         if (n && can(n[2])) return n[0] === 'open' ? `<div class="acts"><span class="btn sm primary">${n[1]}</span></div>`
           : `<div class="acts"><button class="btn sm primary" data-appt="${a.id}" data-status="${n[0]}">${n[1]}</button></div>`;
         return waitNote[st] ? `<div class="q-note">${waitNote[st]}</div>` : '';
@@ -824,7 +853,7 @@
           ${fld('u-tooth', 'Tooth / area', '', { placeholder: 'e.g. 36, upper left' })}
           ${fld('u-cap', 'Caption', '', { placeholder: 'e.g. Before root canal' })}</div>
         <div id="u-status"></div></div></div>` : ''}
-      <div class="gallery-bar"><div class="filters" id="filters"></div><button class="btn sm hidden" id="print-shown">🖨 Print</button></div><div id="gallery"></div>`;
+      <div class="gallery-bar"><div class="filters" id="filters"></div><div class="btns" style="margin:0"><button class="btn sm hidden" id="pdf-shown">⬇ PDF</button><button class="btn sm hidden" id="print-shown">🖨 Print</button></div></div><div id="gallery"></div>`;
 
     if (can('images.write')) {
       wireDropzone(el, async (files) => {
@@ -857,6 +886,10 @@
       pb.classList.toggle('hidden', !printable);
       pb.textContent = `🖨 Print ${filter === 'All' ? 'all' : `these`} (${printable})`;
       pb.onclick = () => printImages(shown, viewer);
+      const pdb = $('#pdf-shown', el);
+      pdb.classList.toggle('hidden', !printable);
+      pdb.textContent = `⬇ PDF ${filter === 'All' ? 'all' : 'these'} (${printable})`;
+      pdb.onclick = () => downloadPdf(shown, viewer);
       if (!shown.length) { $('#gallery', el).innerHTML = '<div class="card empty">No images yet.</div>'; return; }
       let html = ''; let lastDay = '';
       shown.forEach((img, idx) => {
@@ -940,7 +973,271 @@
     w.focus(); w.print();
   }
 
+  // ---- Images as a PDF file, made in the browser: one A4 page per image with the clinic, patient, type, caption and date.
+  const plainText = (html) => { const d = document.createElement('div'); d.innerHTML = html || ''; return d.textContent; };
+  function loadImg(url) {
+    return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('This picture could not be opened (TIFF files cannot be shown by the browser).')); i.src = url; });
+  }
+  async function jpegOf(url, max = 2400) {
+    const im = await loadImg(url);
+    const k = Math.min(1, max / Math.max(im.naturalWidth, im.naturalHeight));
+    const c = document.createElement('canvas'); c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k);
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
+    return { bytes: new Uint8Array(await blob.arrayBuffer()), w: c.width, h: c.height };
+  }
+  // A small PDF writer: Helvetica text (Latin-1) and JPEG pictures, nothing else is needed.
+  function makePdf(pages) {
+    const W = 595.28, H = 841.89, M = 36;
+    const enc = (t) => { const b = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); b[i] = c < 256 ? c : 63; } return b; };
+    const pstr = (t) => `(${String(t).replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/[\u2013\u2014]/g, '-').replace(/\u2026/g, '...')
+      .replace(/[^\x20-\xff]/g, '?').replace(/([\\()])/g, '\\$1')})`;
+    const chunks = []; let len = 0; const offs = [];
+    const push = (x) => { const b = typeof x === 'string' ? enc(x) : x; chunks.push(b); len += b.length; };
+    const obj = (n, body) => { offs[n] = len; push(`${n} 0 obj\n`); body.forEach(push); push('\nendobj\n'); };
+    push('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n');
+    // 1 catalog, 2 pages, 3 Helvetica, 4 Helvetica-Bold, then 3 objects per page: page, content, image
+    const kids = pages.map((_, i) => `${5 + i * 3} 0 R`).join(' ');
+    obj(1, ['<< /Type /Catalog /Pages 2 0 R >>']);
+    obj(2, [`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`]);
+    obj(3, ['<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>']);
+    obj(4, ['<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>']);
+    pages.forEach((p, i) => {
+      const n = 5 + i * 3;
+      const boxW = W - 2 * M, boxTop = H - M - 44, boxBot = M + 46, boxH = boxTop - boxBot;
+      const k = Math.min(boxW / p.img.w, boxH / p.img.h);
+      const dw = p.img.w * k, dh = p.img.h * k, dx = M + (boxW - dw) / 2, dy = boxBot + (boxH - dh) / 2;
+      const t = (font, size, x, y, s) => `BT /${font} ${size} Tf ${x.toFixed(2)} ${y.toFixed(2)} Td ${pstr(s)} Tj ET\n`;
+      const right = (s, size) => W - M - Math.min(String(s).length * size * 0.5, 240);
+      let c = '';
+      c += t('F2', 12, M, H - M - 12, p.head);
+      c += t('F1', 9, right(p.headRight, 9), H - M - 12, p.headRight);
+      if (p.sub) c += t('F1', 10, M, H - M - 28, p.sub);
+      c += `0.55 G 0.6 w ${M} ${H - M - 36} m ${W - M} ${H - M - 36} l S\n`;
+      c += `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${dx.toFixed(2)} ${dy.toFixed(2)} cm /Im${i} Do Q\n`;
+      c += `0.85 G ${M} ${M + 36} m ${W - M} ${M + 36} l S\n`;
+      c += t('F2', 10, M, M + 22, p.foot1);
+      if (p.foot2) c += t('F1', 9, M, M + 8, p.foot2);
+      obj(n, [`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> /XObject << /Im${i} ${n + 2} 0 R >> >> /Contents ${n + 1} 0 R >>`]);
+      const cb = enc(c);
+      obj(n + 1, [`<< /Length ${cb.length} >>\nstream\n`, cb, '\nendstream']);
+      obj(n + 2, [`<< /Type /XObject /Subtype /Image /Width ${p.img.w} /Height ${p.img.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.img.bytes.length} >>\nstream\n`, p.img.bytes, '\nendstream']);
+    });
+    const count = 5 + pages.length * 3;
+    const xref = len;
+    push(`xref\n0 ${count}\n0000000000 65535 f \n`);
+    for (let n = 1; n < count; n++) push(`${String(offs[n]).padStart(10, '0')} 00000 n \n`);
+    push(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
+  async function downloadPdf(list, v) {
+    const imgs = list.filter((i) => i.mime !== 'application/pdf');
+    if (!imgs.length) { toast('This is already a PDF document: use Download.', 'error'); return; }
+    toast(imgs.length > 1 ? `Making a PDF of ${imgs.length} images…` : 'Making the PDF…');
+    try {
+      const who = plainText(v.who ? v.who() : '');
+      const printed = `Made ${fmtDateTime(new Date().toISOString())}`;
+      const pages = [];
+      for (const img of imgs) {
+        pages.push({ img: await jpegOf(v.fileUrl(img)), head: state.clinicName || 'DentoSense', headRight: printed, sub: who,
+          foot1: `${plainText(v.title(img))}${img.caption ? ` · ${img.caption}` : ''}`, foot2: `Added ${fmtDateTime(img.created_at)}` });
+      }
+      const blob = makePdf(pages);
+      const safe = (x) => String(x || '').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-');
+      const name = `${safe(who.replace(/\(.*\)/, '')) || 'patient'}-${imgs.length > 1 ? `${imgs.length}-images` : safe(imgs[0].category || 'image')}-${today(new Date())}.pdf`;
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      toast(`Downloaded ${name}`);
+    } catch (x) { toast(x.message, 'error'); }
+  }
+
+  // ---- Image editor: draw, arrow, box, text, crop, rotate, flip, brightness / contrast / negative.
+  // Saves as a new copy (the original stays) or replaces the original.
+  async function openImageEditor(img, url, onSaved) {
+    let im; try { im = await loadImg(url); } catch (x) { toast(x.message, 'error'); return; }
+    const ed = document.createElement('div');
+    ed.className = 'img-editor';
+    const COLORS = ['#ff3b30', '#ffcc00', '#34c759', '#0a84ff', '#ffffff', '#111111'];
+    ed.innerHTML = `<div class="ie-top">
+        <div class="ie-group" id="ie-tools">
+          <button class="btn sm active" data-tool="pen" title="Draw freehand">✏ Draw</button>
+          <button class="btn sm" data-tool="arrow" title="Arrow">➚ Arrow</button>
+          <button class="btn sm" data-tool="box" title="Box">▭ Box</button>
+          <button class="btn sm" data-tool="circle" title="Circle">◯ Circle</button>
+          <button class="btn sm" data-tool="text" title="Click on the picture to write">T Text</button>
+          <button class="btn sm" data-tool="crop" title="Drag a box, then press Apply crop">⛶ Crop</button></div>
+        <div class="ie-group">${COLORS.map((c, i) => `<button class="ie-col${i ? '' : ' active'}" data-col="${c}" style="background:${c}" title="Colour"></button>`).join('')}
+          <select id="ie-size" title="Line thickness"><option value="2">Thin</option><option value="4" selected>Medium</option><option value="8">Thick</option></select></div>
+        <div class="ie-group">
+          <button class="btn sm" id="ie-rl" title="Rotate left">⟲</button><button class="btn sm" id="ie-rr" title="Rotate right">⟳</button>
+          <button class="btn sm" id="ie-fh" title="Flip left-right">⇋</button><button class="btn sm" id="ie-fv" title="Flip up-down">⇵</button></div>
+        <div class="ie-group">
+          <label title="Brightness">☀ <input type="range" id="ie-b" min="40" max="200" value="100"></label>
+          <label title="Contrast">◐ <input type="range" id="ie-c" min="40" max="250" value="100"></label>
+          <button class="btn sm" id="ie-inv" title="Negative (useful for X-rays)">Negative</button></div>
+        <div class="ie-group">
+          <button class="btn sm" id="ie-undo" title="Undo (Ctrl+Z)">↶ Undo</button><button class="btn sm" id="ie-reset">Start over</button></div>
+      </div>
+      <div class="ie-stage"><canvas></canvas><button class="btn primary hidden" id="ie-crop">✓ Apply crop</button></div>
+      <div class="ie-foot"><span class="small" id="ie-hint">Draw on the picture with the mouse or your finger.</span>
+        <span style="flex:1"></span><button class="btn" id="ie-cancel">Cancel</button><button class="btn primary" id="ie-save">💾 Save…</button></div>`;
+    document.body.appendChild(ed);
+    const cv = $('canvas', ed), ctx = cv.getContext('2d');
+    const hasFilter = 'filter' in ctx;
+    if (!hasFilter) $$('#ie-b, #ie-c, #ie-inv', ed).forEach((x) => { x.disabled = true; x.title = 'Not available in this browser'; });
+    let base = document.createElement('canvas');
+    base.width = im.naturalWidth; base.height = im.naturalHeight; base.getContext('2d').drawImage(im, 0, 0);
+    let anns = [], adj = { b: 100, c: 100, inv: 0 }, tool = 'pen', color = COLORS[0], size = 4, cur = null, crop = null, dirty = false;
+    const hist = [];
+    const clone = (c) => { const n = document.createElement('canvas'); n.width = c.width; n.height = c.height; n.getContext('2d').drawImage(c, 0, 0); return n; };
+    const snap = () => { hist.push({ base, anns: anns.slice(), adj: { ...adj } }); if (hist.length > 30) hist.shift(); dirty = true; };
+    const unit = () => Math.max(base.width, base.height) / 900;
+    const filt = () => `brightness(${adj.b}%) contrast(${adj.c}%)${adj.inv ? ' invert(1)' : ''}`;
+    function drawAnn(x, a) {
+      x.save(); x.strokeStyle = x.fillStyle = a.color; x.lineWidth = a.size * a.u; x.lineCap = x.lineJoin = 'round';
+      if (a.type === 'pen') { x.beginPath(); a.pts.forEach(([px, py], i) => (i ? x.lineTo(px, py) : x.moveTo(px, py))); x.stroke(); }
+      if (a.type === 'box') x.strokeRect(Math.min(a.x1, a.x2), Math.min(a.y1, a.y2), Math.abs(a.x2 - a.x1), Math.abs(a.y2 - a.y1));
+      if (a.type === 'circle') { x.beginPath(); x.ellipse((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2, Math.abs(a.x2 - a.x1) / 2, Math.abs(a.y2 - a.y1) / 2, 0, 0, Math.PI * 2); x.stroke(); }
+      if (a.type === 'arrow') {
+        const ang = Math.atan2(a.y2 - a.y1, a.x2 - a.x1), hd = Math.max(12, a.size * 4) * a.u;
+        x.beginPath(); x.moveTo(a.x1, a.y1); x.lineTo(a.x2, a.y2); x.stroke();
+        x.beginPath(); x.moveTo(a.x2, a.y2);
+        x.lineTo(a.x2 - hd * Math.cos(ang - 0.45), a.y2 - hd * Math.sin(ang - 0.45)); x.lineTo(a.x2 - hd * Math.cos(ang + 0.45), a.y2 - hd * Math.sin(ang + 0.45));
+        x.closePath(); x.fill();
+      }
+      if (a.type === 'text') {
+        x.font = `bold ${Math.round((10 + a.size * 3) * a.u)}px "Segoe UI", Arial, sans-serif`; x.textBaseline = 'top';
+        x.lineWidth = Math.max(2, a.size * a.u * 0.8); x.strokeStyle = a.color === '#111111' ? '#fff' : '#000';
+        x.strokeText(a.text, a.x, a.y); x.fillText(a.text, a.x, a.y);
+      }
+      x.restore();
+    }
+    // the picture with brightness etc. and the drawings, at full size
+    function compose(withDraft = true) {
+      const out = document.createElement('canvas'); out.width = base.width; out.height = base.height;
+      const x = out.getContext('2d');
+      if (hasFilter) x.filter = filt();
+      x.drawImage(base, 0, 0); x.filter = 'none';
+      anns.forEach((a) => drawAnn(x, a));
+      if (withDraft && cur && cur.type !== 'crop') drawAnn(x, cur);
+      return out;
+    }
+    function render() {
+      cv.width = base.width; cv.height = base.height;
+      ctx.drawImage(compose(), 0, 0);
+      if (crop) {
+        const x1 = Math.min(crop.x1, crop.x2), y1 = Math.min(crop.y1, crop.y2), w = Math.abs(crop.x2 - crop.x1), h = Math.abs(crop.y2 - crop.y1);
+        ctx.save(); ctx.fillStyle = 'rgba(0,0,0,.55)';
+        ctx.fillRect(0, 0, cv.width, y1); ctx.fillRect(0, y1 + h, cv.width, cv.height - y1 - h);
+        ctx.fillRect(0, y1, x1, h); ctx.fillRect(x1 + w, y1, cv.width - x1 - w, h);
+        ctx.strokeStyle = '#fff'; ctx.setLineDash([8 * unit(), 6 * unit()]); ctx.lineWidth = 2 * unit(); ctx.strokeRect(x1, y1, w, h); ctx.restore();
+      }
+      $('#ie-crop', ed).classList.toggle('hidden', !(crop && Math.abs(crop.x2 - crop.x1) > 8 && Math.abs(crop.y2 - crop.y1) > 8));
+      $('#ie-undo', ed).disabled = !hist.length;
+    }
+    // rotate / flip / crop: everything so far is baked into the picture
+    function reshape(w, h, paint) {
+      snap();
+      const flat = compose(false); const n = document.createElement('canvas'); n.width = w; n.height = h;
+      paint(n.getContext('2d'), flat);
+      base = n; anns = []; adj = { b: 100, c: 100, inv: 0 }; crop = null; syncAdj(); render();
+    }
+    const syncAdj = () => { $('#ie-b', ed).value = adj.b; $('#ie-c', ed).value = adj.c; $('#ie-inv', ed).classList.toggle('active', !!adj.inv); };
+    const pos = (e) => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * cv.width / r.width, (e.clientY - r.top) * cv.height / r.height]; };
+    const HINT = { pen: 'Draw on the picture with the mouse or your finger.', arrow: 'Drag from where the arrow starts to where it points.', box: 'Drag to draw a box.',
+      circle: 'Drag to draw a circle.', text: 'Click where the text should go.', crop: 'Drag a box around the part to keep, then press "Apply crop".' };
+    $('#ie-tools', ed).onclick = (e) => {
+      const b = e.target.closest('[data-tool]'); if (!b) return;
+      tool = b.dataset.tool; $$('[data-tool]', ed).forEach((x) => x.classList.toggle('active', x === b));
+      $('#ie-hint', ed).textContent = HINT[tool]; if (tool !== 'crop') { crop = null; render(); }
+    };
+    ed.addEventListener('click', (e) => {
+      const c = e.target.closest('[data-col]'); if (!c) return;
+      color = c.dataset.col; $$('[data-col]', ed).forEach((x) => x.classList.toggle('active', x === c));
+    });
+    $('#ie-size', ed).onchange = (e) => { size = Number(e.target.value); };
+    cv.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); const [x, y] = pos(e);
+      if (tool === 'text') {
+        const t = prompt('Text to write on the picture:'); if (!t || !t.trim()) return;
+        snap(); anns.push({ type: 'text', x, y, text: t.trim().slice(0, 120), color, size, u: unit() }); render(); return;
+      }
+      cv.setPointerCapture(e.pointerId);
+      if (tool === 'crop') { crop = { x1: x, y1: y, x2: x, y2: y }; cur = { type: 'crop' }; }
+      else if (tool === 'pen') cur = { type: 'pen', pts: [[x, y]], color, size, u: unit() };
+      else cur = { type: tool, x1: x, y1: y, x2: x, y2: y, color, size, u: unit() };
+      render();
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (!cur) return; const [x, y] = pos(e);
+      if (cur.type === 'crop') { crop.x2 = Math.max(0, Math.min(cv.width, x)); crop.y2 = Math.max(0, Math.min(cv.height, y)); }
+      else if (cur.type === 'pen') cur.pts.push([x, y]); else { cur.x2 = x; cur.y2 = y; }
+      render();
+    });
+    const up = () => {
+      if (!cur) return;
+      const ok = cur.type === 'pen' ? cur.pts.length > 1 : Math.hypot(cur.x2 - cur.x1, cur.y2 - cur.y1) > 4;
+      if (cur.type !== 'crop' && ok) { snap(); anns.push(cur); }
+      cur = null; render();
+    };
+    cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+    $('#ie-crop', ed).onclick = () => {
+      const x1 = Math.round(Math.min(crop.x1, crop.x2)), y1 = Math.round(Math.min(crop.y1, crop.y2));
+      const w = Math.round(Math.abs(crop.x2 - crop.x1)), h = Math.round(Math.abs(crop.y2 - crop.y1));
+      reshape(w, h, (x, flat) => x.drawImage(flat, x1, y1, w, h, 0, 0, w, h));
+    };
+    const rot = (dir) => reshape(base.height, base.width, (x, flat) => { x.translate(flat.height / 2, flat.width / 2); x.rotate(dir * Math.PI / 2); x.drawImage(flat, -flat.width / 2, -flat.height / 2); });
+    $('#ie-rl', ed).onclick = () => rot(-1);
+    $('#ie-rr', ed).onclick = () => rot(1);
+    $('#ie-fh', ed).onclick = () => reshape(base.width, base.height, (x, flat) => { x.translate(flat.width, 0); x.scale(-1, 1); x.drawImage(flat, 0, 0); });
+    $('#ie-fv', ed).onclick = () => reshape(base.width, base.height, (x, flat) => { x.translate(0, flat.height); x.scale(1, -1); x.drawImage(flat, 0, 0); });
+    let adjSnapped = false;
+    const onAdj = (k) => (e) => { if (!adjSnapped) { snap(); adjSnapped = true; } adj[k] = Number(e.target.value); render(); };
+    $('#ie-b', ed).oninput = onAdj('b'); $('#ie-c', ed).oninput = onAdj('c');
+    $('#ie-b', ed).onchange = $('#ie-c', ed).onchange = () => { adjSnapped = false; };
+    $('#ie-inv', ed).onclick = () => { snap(); adj.inv = adj.inv ? 0 : 1; syncAdj(); render(); };
+    const undo = () => { const h = hist.pop(); if (!h) return; ({ base, anns, adj } = { base: h.base, anns: h.anns, adj: { ...h.adj } }); crop = null; syncAdj(); render(); };
+    $('#ie-undo', ed).onclick = undo;
+    $('#ie-reset', ed).onclick = () => {
+      if (!dirty || !confirm('Throw away all changes and start again from the original picture?')) return;
+      const b = document.createElement('canvas'); b.width = im.naturalWidth; b.height = im.naturalHeight; b.getContext('2d').drawImage(im, 0, 0);
+      snap(); base = b; anns = []; adj = { b: 100, c: 100, inv: 0 }; crop = null; syncAdj(); render();
+    };
+    const keys = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+      if (e.key === 'Escape') { e.stopImmediatePropagation(); close(); }
+    };
+    document.addEventListener('keydown', keys, true);
+    function close(force) {
+      if (!force && dirty && !confirm('Close the editor without saving your changes?')) return;
+      document.removeEventListener('keydown', keys, true); ed.remove();
+    }
+    $('#ie-cancel', ed).onclick = () => close();
+    $('#ie-save', ed).onclick = async () => {
+      if (!dirty) { toast('Nothing has been changed yet.'); return; }
+      const how = await chooseModal({ title: 'Save the edited picture', message: 'Keep the original picture and add the edited one next to it, or replace the original?',
+        choices: [{ label: 'Save as a new copy (keep original)', value: 'copy', cls: 'primary' }, { label: 'Replace the original', value: 'replace' }] });
+      if (!how) return;
+      if (how === 'replace' && !confirm('The original picture will be replaced and cannot be brought back. Continue?')) return;
+      const btn = $('#ie-save', ed); btn.disabled = true; btn.textContent = 'Saving…';
+      try {
+        const png = /png|gif|bmp/.test(img.mime);
+        const out = compose(false);
+        if (!png) { const w = document.createElement('canvas'); w.width = out.width; w.height = out.height; const x = w.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, w.width, w.height); x.drawImage(out, 0, 0); out.getContext('2d').drawImage(w, 0, 0); }
+        const blob = await new Promise((r) => out.toBlob(r, png ? 'image/png' : 'image/jpeg', 0.92));
+        const file = new File([blob], png ? 'edited.png' : 'edited.jpg', { type: blob.type });
+        const saved = await uploadFile(`/api/images/${img.id}/edited`, file, { 'X-Mode': how }, () => { });
+        toast(how === 'replace' ? 'Picture replaced with the edited one.' : 'Edited picture saved as a new copy.');
+        close(true); onSaved(saved, how);
+      } catch (x) { toast(x.message, 'error'); btn.disabled = false; btn.textContent = '💾 Save…'; }
+    };
+    render();
+  }
+
   // Printable visit report for the patient / a referral: clinical details only, nothing about billing.
+  // who may print the visit report: staff who read the notes, and the front desk (print only)
+  const canReport = () => can('visits.read') || can('visits.report');
   async function printVisitReport({ patient: p, visit: v, appointment: a, images = [] }) {
     const photos = images.filter((i) => i.mime !== 'application/pdf');
     let withPhotos = false;
@@ -1013,25 +1310,35 @@
     lb.className = 'lightbox';
     document.body.appendChild(lb);
     function show() {
-      const img = list[idx]; const url = v.fileUrl(img);
+      const img = list[idx]; let url = v.fileUrl(img);
       lb.innerHTML = `<div class="lb-top"><div><b>${v.title(img)}</b>
           <span class="small" style="opacity:.7"> &nbsp;${idx + 1} / ${list.length}</span></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           ${img.mime === 'application/pdf' ? `<a class="btn sm" href="${url}" target="_blank" rel="noopener">Open PDF</a>` : ''}
           ${img.mime === 'application/pdf' ? '' : '<button class="btn sm" id="lb-print" title="Print this image">🖨 Print</button>'}
           ${list.length > 1 ? `<button class="btn sm" id="lb-print-all" title="Print every image in this set, one per page">🖨 Print all ${list.length}</button>` : ''}
+          ${img.mime === 'application/pdf' ? '' : '<button class="btn sm" id="lb-pdf" title="Download this image as a PDF file">⬇ PDF</button>'}
+          ${list.length > 1 ? `<button class="btn sm" id="lb-pdf-all" title="Download every image in this set as one PDF file">⬇ PDF all ${list.length}</button>` : ''}
           <a class="btn sm" href="${url}?download=1">Download</a>
+          ${v.noun === 'image' && can('images.write') && img.mime !== 'application/pdf' ? '<button class="btn sm" id="lb-draw" title="Draw on, crop, rotate or brighten this picture">🖌 Edit image</button>' : ''}
           ${v.canEdit ? '<button class="btn sm" id="lb-edit">Edit details</button>' : ''}
           ${v.canDelete ? '<button class="btn sm" id="lb-del">Delete</button>' : ''}
           <button class="btn sm" id="lb-close">Close ✕</button></div></div>
         <div class="lb-stage">${img.mime === 'application/pdf' ? `<a class="btn" href="${url}" target="_blank" rel="noopener">Open PDF document</a>`
-          : `<img src="${url}" alt="" title="Click to zoom">`}
+          : `<img src="${url}${img.size ? `?s=${img.size}` : ''}" alt="" title="Click to zoom">`}
           ${list.length > 1 ? '<button class="nav-btn prev" aria-label="Previous">‹</button><button class="nav-btn next" aria-label="Next">›</button>' : ''}</div>
         <div class="lb-info">${esc(img.caption || '')}<br><span style="opacity:.7">uploaded ${fmtDateTime(img.created_at)} · by ${esc(img.uploaded_by_name || '—')} · ${fmtSize(img.size)}${img.original_name ? ` · ${esc(img.original_name)}` : ''}</span></div>`;
       $('#lb-close', lb).onclick = closeLightbox;
       const pr = $('#lb-print', lb), pa = $('#lb-print-all', lb);
       if (pr) pr.onclick = () => printImages([img], v);
       if (pa) pa.onclick = () => printImages(list, v);
+      const pd = $('#lb-pdf', lb), pdA = $('#lb-pdf-all', lb), dr = $('#lb-draw', lb);
+      if (pd) pd.onclick = () => downloadPdf([img], v);
+      if (pdA) pdA.onclick = () => downloadPdf(list, v);
+      if (dr) dr.onclick = () => openImageEditor(img, url, (saved, how) => {
+        if (how === 'replace') { list[idx] = saved; show(); } else { closeLightbox(); }
+        onChange();
+      });
       const im = $('.lb-stage img', lb);
       if (im) im.onclick = () => { im.style.transform = im.style.transform ? '' : 'scale(2)'; };
       const pv = $('.prev', lb), nx = $('.next', lb);
@@ -1048,7 +1355,7 @@
     }
     function step(d) { idx = (idx + d + list.length) % list.length; show(); }
     lbKeys = (e) => {
-      if ($('#modal-root').innerHTML) return;
+      if ($('#modal-root').innerHTML || $('.img-editor')) return;
       if (e.key === 'Escape') closeLightbox();
       if (e.key === 'ArrowLeft') step(-1);
       if (e.key === 'ArrowRight') step(1);
@@ -1087,7 +1394,7 @@
           ${status}
           ${a && a.reason && !(v && v.complaint) ? `<div class="small muted">${esc(a.reason)}</div>` : ''}</div>
         <div class="nowrap">${a && mayOpen(a) ? `<a class="btn sm" href="#/visit/${a.id}">Open</a>` : ''}
-          ${v && can('visits.read') ? ` <button class="btn sm" data-vprint="${v.id}" title="Printable visit report (no billing)">🖨 Print</button>` : ''}
+          ${v && canReport() ? ` <button class="btn sm" data-vprint="${v.id}" title="Printable visit report (no billing)">🖨 Print</button>` : ''}
           ${v && !a && can('visits.write') ? ` <button class="btn sm" data-edit="${v.id}">Edit</button>` : ''}
           ${v && can('visits.delete') ? ` <button class="btn sm danger" data-del="${v.id}" title="Delete this visit's notes">✕</button>` : ''}</div></div>
         ${notes.length ? `<dl class="details">${notes.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl>` : ''}
@@ -1125,7 +1432,9 @@
       const vp = e.target.closest('[data-vprint]');
       if (vp) {
         const en = data.entries.find((x) => x.visit && x.visit.id === Number(vp.dataset.vprint));
-        return printVisitReport({ patient: getP(), visit: en.visit, appointment: en.appointment, images: en.visit.images || [] });
+        if (can('visits.read')) return printVisitReport({ patient: getP(), visit: en.visit, appointment: en.appointment, images: en.visit.images || [] });
+        try { return printVisitReport({ patient: getP(), visit: await api('GET', `/api/visits/${en.visit.id}/report`), appointment: en.appointment, images: en.visit.images || [] }); }
+        catch (x) { toast(x.message, 'error'); return; }
       }
       const ed = e.target.closest('[data-edit]');
       if (ed) {
@@ -1345,12 +1654,12 @@
   }
 
   // The dentist sends an insurance patient for approval with the treatment plan and what to charge (saved to the notes too)
-  function askApprovalSend(d, plan, billing) {
+  function askApprovalSend(d, plan, billing, mode = 'today') {
     return new Promise((resolve) => {
       let done = false;
       openModal({
-        title: '🛡 Send to the secretary for insurance approval', submitLabel: 'Send for approval', wide: true,
-        body: `<p style="margin-top:0"><b>${esc(fullName(d.patient))}</b>${d.patient.insurance_provider ? ` · ${esc(d.patient.insurance_provider)}` : ''}. The secretary gets these to ask the insurer for approval.</p>
+        title: mode === 'later' ? '📅 Send for insurance approval another day' : '🛡 Send to the secretary for insurance approval today', submitLabel: mode === 'later' ? 'Send for approval another day' : 'Send for approval', wide: true,
+        body: `<p style="margin-top:0"><b>${esc(fullName(d.patient))}</b>${d.patient.insurance_provider ? ` · ${esc(d.patient.insurance_provider)}` : ''}. ${mode === 'later' ? 'The secretary requests the approval from the insurer and can end the visit: the patient comes back another day once it is approved.' : 'The secretary gets these to ask the insurer for approval now, and sends the patient back to you with the answer.'}</p>
           <div class="form-grid">
             ${fld('plan', '📋 Treatment plan', plan, { textarea: true, placeholder: 'e.g. RCT 36 over 2 visits, then crown' })}
             ${fld('billing', '🧾 What to charge', billing, { textarea: true, placeholder: 'e.g. RCT 36; Crown 36 (PFM); X-ray (2)' })}
@@ -1484,12 +1793,13 @@
     // Header: who the patient is, the warnings that matter in the chair, where the visit stands and the one next action
     function renderHead() {
       const a = d.appointment, p = d.patient, ag = age(p.dob);
-      const n = NEXT[a.status];
+      const n = a.status === 'approval' && a.approval_mode === 'later' ? ['done', '✓ End visit (approval another day)', 'payments.write'] : NEXT[a.status];
       const action = a.status === 'done' ? '<span class="saved-note">✓ This visit is finished.</span>'
-        : n && can(n[2]) ? `<button class="btn primary" id="v-next" data-status="${n[0]}">${n[1]}</button>
+        : n && can(n[2]) ? `<button class="btn primary" id="v-next" data-status="${n[0]}">${a.status === 'in_chair' && insured(p) ? '↩ Send to secretary for billing' : n[1]}</button>
           ${a.status === 'scheduled' && can('appointments.write') ? '<button class="btn" data-status="no_show" title="The patient did not come: they will be red-listed">✕ Missed</button>' : ''}
           ${a.status === 'payment' && can('payments.write') ? '<button class="btn" data-status="waiting" title="A mistake in the notes or the cost: send the patient back to the dentist to correct it">↩ Return to dentist to correct</button>' : ''}
-          ${a.status === 'in_chair' && insured(p) && can('visits.write') ? '<button class="btn" data-status="approval" title="The insurer must approve the treatment first: the secretary gets the approval and sends the patient back to you">🛡 Send to secretary for approval</button>' : ''}`
+          ${a.status === 'in_chair' && insured(p) && can('visits.write') ? '<button class="btn" data-status="approval" data-mode="today" title="The insurer must approve the treatment first: the secretary gets the approval today and sends the patient back to you">🛡 Send for approval today</button><button class="btn" data-status="approval" data-mode="later" title="The approval will take time: the secretary requests it and ends the visit; the patient comes back another day">📅 Send for approval another day</button>' : ''}
+          ${a.status === 'approval' && a.approval_mode === 'later' && can('payments.write') ? '<button class="btn" data-status="waiting" title="Send the patient back to the dentist after all">🛡 Send back to the dentist</button>' : ''}`
         : WAIT[a.status] ? `<span class="q-note">${WAIT[a.status]}</span>` : '';
       // earlier visits (not counting this one) and scanned paper files: tells the dentist whether there is any history to look at
       const prior = Math.max(0, (p.visit_count || 0) - (d.visit_exists ? 1 : 0)), firstVisit = !prior && !p.record_count;
@@ -1502,7 +1812,7 @@
             ${can('visits.read') && firstVisit ? '<span class="first-visit" title="No earlier visits or old records in DentoSense">✨ First visit</span>' : ''}
             ${a.reason && !can('visits.read') ? `<span>Reason: <b>${esc(a.reason)}</b></span>` : ''}</div>
           ${p.medications ? `<div class="small" style="margin-top:6px"><b>Medications:</b> ${esc(p.medications)}</div>` : ''}</div>
-        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${can('visits.read') && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${(can('visits.write') ? started() : canRemind()) ? '<button class="btn" id="v-remind" title="Remind the team to contact this patient after a while, e.g. a recall in 6 months">⏰ Remind patient</button>' : ''}${hist}${action}</div></div>
+        <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${canReport() && d.visit_exists ? '<button class="btn" id="v-print" title="Printable report of this visit: notes, treatment and medicine, without billing">🖨 Print report</button>' : ''}${(can('visits.write') ? started() : canRemind()) ? '<button class="btn" id="v-remind" title="Remind the team to contact this patient after a while, e.g. a recall in 6 months">⏰ Remind patient</button>' : ''}${hist}${action}</div></div>
         ${['waiting', 'in_chair', 'approval'].includes(a.status) ? apprNote(a, true) : ''}
         ${a.return_note && ['waiting', 'in_chair'].includes(a.status) ? `<div class="back-note big">↩ <b>Sent back by the front desk to correct:</b> ${esc(a.return_note)}</div>` : ''}
         ${remLine(d.reminders)}
@@ -1516,7 +1826,7 @@
       const ro = !can('visits.write') || !inChair();
       const dflt = v.dentist_id ?? d.appointment.dentist_id ?? (state.user.role === 'dentist' ? state.user.id : '');
       const p = d.patient;
-      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · <b>${esc(p.insurance_provider)}</b>` : ''}${p.insurance_number ? ` <span class="muted">(member no. ${esc(p.insurance_number)})</span>` : ''} · ${d.appointment.visit_limit_hidden ? 'insurance limit for this visit <b>Hidden</b> <span class="muted">(not disclosed by the insurer)</span>' : d.appointment.visit_limit_cents ? `insurance limit for this visit <b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : `<span class="muted">insurance limit for this visit not entered${p.insurance_limit_cents ? ` (last recorded ${fmtMoney(p.insurance_limit_cents)})` : ''}</span>`}</div>` : '';
+      const limitLine = insured(p) ? `<div class="ins-limit">🛡 <b>${esc(PAYER_LABEL[p.payer_type])}</b>${p.insurance_provider ? ` · <b>${esc(p.insurance_provider)}</b>` : ''}${p.insurance_number ? ` <span class="muted">(member no. ${esc(p.insurance_number)})</span>` : ''} · ${d.appointment.visit_limit_hidden === 2 ? 'insurance limit for this visit: <b>🧾 Already billed</b> <span class="muted">(billed to the insurer before)</span>' : d.appointment.visit_limit_hidden ? 'insurance limit for this visit <b>Hidden</b> <span class="muted">(not disclosed by the insurer)</span>' : d.appointment.visit_limit_cents ? `insurance limit for this visit <b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : `<span class="muted">insurance limit for this visit not entered${p.insurance_limit_cents ? ` (last recorded ${fmtMoney(p.insurance_limit_cents)})` : ''}</span>`}</div>` : '';
       el.innerHTML = `<form class="card" id="v-notes"><div class="card-head"><h2>Doctor's notes</h2>
           <span class="saved-note" id="v-saved">${v.updated_at && v.updated_at !== v.created_at ? `Saved ${fmtDateTime(v.updated_at)}` : ''}</span></div>
         ${limitLine}
@@ -1561,7 +1871,7 @@
     // The dentist's treatment, as the front desk sees it (for the bill / the insurance claim form)
     function treatBox() {
       const t = d.treatment_info || {};
-      const rows = [['🦷 Treatment done', t.treatment], ['💊 Medication', t.medicine], ['🧾 What to charge', t.billing]].filter(([, x]) => x);
+      const rows = [['🦷 Treatment done', t.treatment], ['💊 Medication', t.medicine], ['🧾 What to charge', t.billing], ['📅 Next appointment', t.next]].filter(([, x]) => x);
       if (!rows.length) return started() && !(d.bill && d.bill.status) ? `<div class="treat-box empty-t">🧾 <b>Billing</b>: the dentist hasn't written what to charge yet. It appears here as soon as they save it in their notes.</div>` : '';
       return `<div class="treat-box"><div class="treat-h">From ${esc(t.dentist_name || 'the dentist')}${insured(d.patient) ? ' <span class="small muted">· for the insurance claim</span>' : ''}</div>
         <dl class="details">${rows.map(([l, x]) => `<dt>${l}</dt><dd>${esc(x)}</dd>`).join('')}</dl></div>`;
@@ -1587,10 +1897,12 @@
         } else
         html += `<div class="card"><div class="card-head"><h2>Bill &amp; payment</h2>
           ${acc.charged_cents && acc.balance_cents <= 0 ? '<span class="badge done">Fully paid</span>' : total ? `<span class="badge done">Paid ${fmtMoney(total)} today</span>`
+            : d.payments.length ? '<span class="badge waiting">Nothing paid today</span>'
             : d.bill && d.bill.status && !d.charges.length ? `<span class="badge done">${BILL_LABEL[d.bill.status]}</span>`
-            : !acc.charged_cents && acc.insurance_pending_cents ? '<span class="badge payment">Insurance claim</span>' : `<span class="badge waiting">${ins ? 'Amount not entered' : 'Not paid yet'}</span>`}</div>
+            : ins && d.charges.some((c) => c.billed_to === 'insurance') ? (d.charges.filter((c) => c.billed_to === 'insurance').every((c) => c.claim_status === 'cleared') ? '<span class="badge done">Already paid</span>' : '<span class="badge payment">Already billed</span>')
+            : !acc.charged_cents && acc.insurance_pending_cents ? '<span class="badge payment">Already billed</span>' : `<span class="badge waiting">${ins ? 'Amount not entered' : 'Not paid yet'}</span>`}</div>
           ${acctHtml(d.account, d.patient)}
-          ${ins ? `<div class="ins-limit">🛡 <b>${esc(d.patient.insurance_provider || 'Insurance')}</b>${d.patient.insurance_number ? ` <span class="muted">(member no. ${esc(d.patient.insurance_number)})</span>` : ''} · Insurance limit for this visit: ${d.appointment.visit_limit_hidden ? '<b>Hidden</b> <span class="muted">(not disclosed)</span>' : d.appointment.visit_limit_cents ? `<b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : '<span class="muted">not entered</span>'}
+          ${ins ? `<div class="ins-limit">🛡 <b>${esc(d.patient.insurance_provider || 'Insurance')}</b>${d.patient.insurance_number ? ` <span class="muted">(member no. ${esc(d.patient.insurance_number)})</span>` : ''} · Insurance limit for this visit: ${d.appointment.visit_limit_hidden === 2 ? '<b>🧾 Already billed</b>' : d.appointment.visit_limit_hidden ? '<b>Hidden</b> <span class="muted">(not disclosed)</span>' : d.appointment.visit_limit_cents ? `<b>${fmtMoney(d.appointment.visit_limit_cents)}</b>` : '<span class="muted">not entered</span>'}
             ${can('appointments.write') && d.appointment.status !== 'done' ? ` <button type="button" class="link-btn" data-vlimit>${d.appointment.visit_limit_cents || d.appointment.visit_limit_hidden ? 'change' : 'enter'}</button>` : ''}</div>` : ''}
           ${!can('visits.read') ? treatBox() : ''}
           <div class="sub-h">${ins ? 'Insurance to be billed' : 'Treatment cost'}</div>
@@ -1613,21 +1925,22 @@
             ${y.reference ? `<span class="small muted">· ${esc(y.reference)}</span>` : ''}</span></div>`).join('')}
           ${pw && collapsed ? '<button type="button" class="link-btn" id="v-pay-more">+ Add another payment</button>' : ''}
           ${pw ? `<form id="v-pay" class="form-grid${collapsed ? ' hidden' : ''}" style="margin-top:8px">
-            <label class="field"><span class="req">Amount paid${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}</span><input name="amount" required inputmode="decimal" placeholder="${acc.balance_cents > 0 ? `Balance is ${(acc.balance_cents / 100).toFixed(2)}` : 'e.g. 1500'}"></label>
+            <label class="field"><span class="req">Amount paid${state.pay && state.pay.currency ? ` (${esc(state.pay.currency)})` : ''}</span><input name="amount" required inputmode="decimal" placeholder="${acc.balance_cents > 0 ? `Balance is ${(acc.balance_cents / 100).toFixed(2)}` : 'e.g. 1500'}"><small class="muted">Type 0 if nothing was paid</small></label>
             ${fld('reference', 'Receipt / transaction no.', '', { placeholder: 'optional' })}
+            ${ZERO_WHY}
             <div class="full"><div class="lbl req">Paid by</div><div class="pay-options">${methods.map((x, i) => `<label class="chip-radio"><input type="radio" name="method_id" value="${x.id}" required ${i === 0 ? 'checked' : ''}><span>${esc(x.name)}</span></label>`).join('')}</div></div>
             ${fld('description', 'For', (d.visit && d.visit.treatment) || d.appointment.reason || '', { full: true, placeholder: 'e.g. Filling 36' })}
             <div class="full" style="display:flex;gap:8px;justify-content:flex-end;align-items:center"><span class="form-error"></span>
               <button class="btn primary">Save payment</button></div></form>`
           : d.payments.length ? '' : !atDesk() && can('payments.write') ? lockNote('Payments', 'returns the patient to the front desk') : '<p class="small muted">The front desk records the amount paid here.</p>'}` : ''}</div>`;
       }
-      if (can('images.write')) {   // photos are for the clinical team; the front desk sees only the bill and payments here
+      if (can('images.read')) {   // the clinical team adds photos; the front desk only views them
         html += `<div class="card"><div class="card-head"><h2>Photos &amp; X-rays</h2></div>
-          ${!started() ? lockNote('Photos') : !inChair() ? closedNote('Photos') : can('images.write') ? `<div class="dropzone" id="dz" style="padding:12px"><div class="btns" style="margin-top:0;align-items:end">
+          ${!can('images.write') ? '' : !started() ? lockNote('Photos') : !inChair() ? closedNote('Photos') : `<div class="dropzone" id="dz" style="padding:12px"><div class="btns" style="margin-top:0;align-items:end">
             <button type="button" class="btn primary" id="take">📷 Take photo</button><button type="button" class="btn" id="choose">Choose files…</button>
             <select name="u-cat" style="width:auto" title="Type of image">${IMAGE_CATEGORIES.map((c) => `<option ${c === 'Intraoral photo' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
             <input type="file" id="f-take" accept="image/*" capture="environment" hidden><input type="file" id="f-choose" accept="image/*,application/pdf" multiple hidden>
-            <div id="u-status"></div></div>` : ''}
+            <div id="u-status"></div></div>`}
           <div class="visit-photos" id="v-photos">${d.images.map((img, i) => `<div class="mini-thumb" data-idx="${i}">${img.mime === 'application/pdf' ? 'PDF' : `<img src="/api/images/${img.id}/file" alt="">`}</div>`).join('')
             || '<span class="small muted">No photos for this visit.</span>'}</div></div>`;
       }
@@ -1661,6 +1974,7 @@
         if (ce) chargeModal({ charge: d.charges.find((c) => c.id === Number(ce.dataset.cedit)), onSaved: () => refresh(true) });
       };
       const pf = $('#v-pay', el);
+      if (pf) zeroPayWire(pf);
       if (pf) pf.onsubmit = async (e) => {
         e.preventDefault();
         const err = $('.form-error', pf); err.textContent = '';
@@ -1761,8 +2075,10 @@
       if (e.target.closest('#v-hist')) openHistory();
       if (e.target.closest('#v-print')) {
         if (notesDirty && can('visits.write') && !(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
-        if (!d.visit) { toast('There are no notes for this visit yet.', 'error'); return; }
-        printVisitReport({ patient: d.patient, visit: d.visit, appointment: d.appointment, images: d.images || [] });
+        let rv = d.visit;
+        if (!rv && d.visit_id && !can('visits.read')) { try { rv = await api('GET', `/api/visits/${d.visit_id}/report`); } catch (x) { toast(x.message, 'error'); return; } }
+        if (!rv) { toast('There are no notes for this visit yet.', 'error'); return; }
+        printVisitReport({ patient: d.patient, visit: rv, appointment: d.appointment, images: d.images || [] });
       }
     });
 
@@ -1801,7 +2117,7 @@
       }
       if (e.target.closest('#v-remind')) return reminderModal({ patient: d.patient, apptId, onSaved: () => refresh(true) });
       if (e.target.closest('[data-vlimit]')) {
-        const v = await askVisitLimit({ name: fullName(d.patient), provider: d.patient.insurance_provider, current_cents: d.appointment.visit_limit_cents, current_hidden: !!d.appointment.visit_limit_hidden, last_cents: d.patient.insurance_limit_cents });
+        const v = await askVisitLimit({ name: fullName(d.patient), provider: d.patient.insurance_provider, current_cents: d.appointment.visit_limit_cents, current_hidden: d.appointment.visit_limit_hidden, last_cents: d.patient.insurance_limit_cents });
         if (v === null) return;
         try { await api('PUT', `/api/appointments/${d.appointment.id}`, { insurance_limit: v }); toast('Insurance limit saved.', 'success'); await refresh(true); }
         catch (x) { toast(x.message, 'error'); }
@@ -1813,11 +2129,12 @@
       let extra = {};
       if (to === 'approval') {
         const nf = $('#v-notes', main), el = nf && nf.elements;
-        const out = await askApprovalSend(d, el ? el.treatment_plan.value : (d.visit && d.visit.treatment_plan) || '', el ? el.billing.value : (d.visit && d.visit.billing) || '');
+        const mode = b.dataset.mode === 'later' ? 'later' : 'today';
+        const out = await askApprovalSend(d, el ? el.treatment_plan.value : (d.visit && d.visit.treatment_plan) || '', el ? el.billing.value : (d.visit && d.visit.billing) || '', mode);
         if (!out) return;
         if (el) { el.treatment_plan.value = out.plan; el.billing.value = out.billing; notesDirty = true; }
         if (!(await saveNotes())) { toast('Save the notes first: they could not be saved.', 'error'); return; }
-        extra = { approval_request: out.note };
+        extra = { approval_request: out.note, approval_mode: mode };
       }
       if (to === 'waiting' && d.appointment.status === 'payment') {
         const why = prompt(`Return ${fullName(d.patient)} to the dentist to correct a mistake?\n\nWhat needs correcting (required), e.g. "wrong tooth in treatment done", "cost entered twice":`, '');
@@ -1829,6 +2146,11 @@
         const out = await askApprovalOutcome(d);
         if (!out) return;
         extra = out;
+      }
+      if (to === 'done' && d.appointment.status === 'approval') {   // approval another day: the desk ends the visit
+        const note = prompt(`End ${fullName(d.patient)}'s visit? The insurance approval will be done another day and the patient comes back once it is approved.\n\nNote (optional), e.g. "requested from AAR, call patient on Monday":`, '');
+        if (note === null) return;
+        extra = { approval_reply: note.trim() };
       }
       if (to === 'no_show' && !confirm(`Mark this appointment as missed?\n\n${fullName(d.patient)} will be red-listed: their next booking will need a dentist's approval.`)) return;
       if (to === 'payment') {
@@ -1897,13 +2219,14 @@
         ${!payment && balance > 0 ? `<p class="owe-chip" style="margin:0 0 12px">Balance remaining: ${fmtMoney(balance)}. Part payments are fine.</p>` : ''}
         <div class="form-grid">
           <label class="field"><span class="req">Amount paid${ps.currency ? ` (${esc(ps.currency)})` : ''}</span>
-            <input name="amount" required inputmode="decimal" placeholder="e.g. 1500" value="${payment ? (payment.amount_cents / 100).toFixed(2) : ''}"></label>
+            <input name="amount" required inputmode="decimal" placeholder="e.g. 1500" value="${payment ? (payment.amount_cents / 100).toFixed(2) : ''}"><small class="muted">Type 0 if nothing was paid</small></label>
           ${fld('paid_on', 'Date paid', payment ? payment.paid_on : today(), { type: 'date', req: true, max: today() })}
           <div class="full"><div class="lbl req">Paid by</div><div class="pay-options">${methods.map((m, i) => `<label class="chip-radio">
             <input type="radio" name="method_id" value="${m.id}" required ${(payment ? m.id === payment.method_id : i === 0) ? 'checked' : ''}><span>${esc(m.name)}</span></label>`).join('')
             || '<span class="small muted">No payment options are set up. An administrator can add them on the Payments page.</span>'}</div></div>
           ${fld('description', 'For (treatment / service)', payment?.description, { placeholder: 'e.g. Filling 36, consultation, cleaning' })}
           ${fld('reference', 'Receipt / transaction no.', payment?.reference, { placeholder: 'optional' })}
+          ${ZERO_WHY}
           ${dentistField}
         </div>`,
       onSubmit: async (d) => {
@@ -1914,6 +2237,7 @@
         if (onSaved) await onSaved();
       },
     });
+    zeroPayWire(form, payment && payment.amount_cents === 0);
     if (fixed) return;
     const q = $('#pp-q', form), res = $('#pp-res', form);
     q.addEventListener('input', debounce(async () => {
@@ -1968,7 +2292,7 @@
 
   function paymentsTable(list, showPatient) {
     if (!list.length) return '<div class="empty">No payments.</div>';
-    const ed = false;   // payments are not corrected or deleted from the Payments page
+    const ed = can('payments.edit');   // only the payment master corrects or deletes payments
     return `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th>${showPatient ? '<th>Patient</th>' : ''}<th class="num">Amount</th><th>Paid by</th><th>Dentist</th>
       <th class="hide-sm">For</th><th class="hide-sm">Receipt / ref.</th><th class="hide-sm">Received by</th>${ed ? '<th></th>' : ''}</tr></thead><tbody>
       ${list.map((y) => `<tr><td class="nowrap">${fmtDate(y.paid_on)}</td>
@@ -1996,7 +2320,7 @@
   async function viewPayments(main, m, view) {
     const range = state.payRange || (state.payRange = { from: today(), to: today() });
     const monthStart = () => `${today().slice(0, 8)}01`;
-    main.innerHTML = `<div class="page-head"><div><h1>Payments</h1><div class="muted">Money received from patients. Payments are entered on the patient's visit.</div></div></div>
+    main.innerHTML = `<div class="page-head"><div><h1>Payments</h1><div class="muted">Money received from patients. Payments are entered on the patient's visit.</div></div>${can('payments.edit') ? '<div class="actions"><button class="btn primary" id="y-new">+ Record a payment</button></div>' : ''}</div>
       <div class="card"><div class="card-head" style="justify-content:flex-start;flex-wrap:wrap">
         <label class="small muted">From <input type="date" id="y-from" style="width:auto"></label>
         <label class="small muted">to <input type="date" id="y-to" style="width:auto"></label>
@@ -2004,7 +2328,7 @@
         <button class="btn sm" data-range="month">This month</button></div>
         <div id="ytotals"></div><div id="ydent"></div><div id="ylist"></div></div>
       <div class="card"><div class="card-head"><h2>Balances still owed</h2></div><div id="ybal"></div></div>
-      <div class="card"><div class="card-head"><h2>🛡 Insurance to be claimed</h2>${can('claims.manage') ? '<a class="btn sm" href="#/claims">Manage claims →</a>' : ''}</div>
+      <div class="card"><div class="card-head"><h2>🛡 Insurance already billed (not yet paid)</h2>${can('claims.manage') ? '<a class="btn sm" href="#/claims">Manage claims →</a>' : ''}</div>
         <p class="small muted" style="margin-top:0">Amounts insurance companies still have to pay. They are not owed by the patients and are not in the totals above${can('claims.manage') ? '; mark them as cleared or rejected on the Insurance claims page' : '; the administrator clears them when the insurer pays'}.</p>
         <div id="yins"></div></div>
       ${can('payments.options') ? `<div class="card" id="y-options"><div class="card-head"><h2>Payment options</h2></div>
@@ -2053,13 +2377,13 @@
       const days = (x) => Math.max(0, Math.round((new Date(`${today()}T00:00`) - new Date(`${x}T00:00`)) / 864e5));
       $('#yins', main).innerHTML = due.claims.length ? `
         <div class="pay-totals">${due.by_insurer.map((b) => `<div class="stat small-stat"><div class="v">${fmtMoney(b.cents)}</div><div class="l">${esc(b.name)}</div></div>`).join('')}</div>
-        <div class="table-wrap"><table class="table"><thead><tr><th>Patient</th><th>Insurer</th><th class="hide-sm">Treatment</th><th class="num">Amount</th><th class="hide-sm">Entered</th><th>Waiting</th></tr></thead><tbody>
+        <div class="table-wrap"><table class="table"><thead><tr><th>Patient</th><th>Insurer</th><th class="hide-sm">Treatment</th><th class="num">Amount</th><th class="hide-sm">Billed on</th><th>Billed for</th></tr></thead><tbody>
         ${due.claims.map((c) => `<tr><td><a href="#/patients/${c.patient_id}"><b>${esc(fullName(c))}</b></a> <span class="small muted nowrap">${esc(c.file_no)}</span></td>
           <td>${esc(c.insurer || 'Insurance')}${c.claim_ref ? ` <span class="small muted">· ${esc(c.claim_ref)}</span>` : ''}</td><td class="hide-sm">${esc(c.description)}</td>
           <td class="num nowrap"><b>${fmtMoney(c.amount_cents)}</b></td><td class="nowrap hide-sm">${fmtDate(c.charged_on)}</td>
           <td class="nowrap"><span class="${days(c.charged_on) > 30 ? 'owe-text' : ''}">${days(c.charged_on)} day${days(c.charged_on) === 1 ? '' : 's'}</span></td></tr>`).join('')}</tbody></table></div>
-        <p class="small muted">Total to be claimed: <b>${fmtMoney(due.total_cents)}</b> in ${due.claims.length} claim${due.claims.length === 1 ? '' : 's'}.</p>`
-        : '<div class="empty">No insurance amounts waiting to be claimed.</div>';
+        <p class="small muted">Total already billed, not yet paid: <b>${fmtMoney(due.total_cents)}</b> in ${due.claims.length} claim${due.claims.length === 1 ? '' : 's'}.</p>`
+        : '<div class="empty">Nothing already billed is waiting for payment.</div>';
       if (can('payments.options')) {
         $('#y-methods', main).innerHTML = `<table class="table"><thead><tr><th>Option</th><th>Shown?</th><th>Used</th><th></th></tr></thead><tbody>
           ${ps.methods.map((x, i) => `<tr><td><b>${esc(x.name)}</b></td>
@@ -2090,6 +2414,7 @@
       const dt = e.target.closest('[data-dent]');
       if (dt) { state.payDentist = dt.dataset.dent && dt.dataset.dent !== state.payDentist ? dt.dataset.dent : null; showPayments(lastLabel); return; }
       if (e.target.closest('#ylist')) return paymentsTableClick(e, list, load);
+      if (e.target.closest('#y-new')) return paymentModal({ onSaved: load });   // the payment master adds a payment for any patient
       const methods = state.pay ? state.pay.methods : [];
       const pick = (attr) => { const b = e.target.closest(`[${attr}]`); return b && methods.find((x) => x.id === Number(b.getAttribute(attr))); };
       const save = async (id, body) => { state.pay = null; await api('PUT', `/api/payment-methods/${id}`, body); await load(); };
@@ -2133,9 +2458,9 @@
   // a refused claim (Rejected) moves onto the patient's own bill.
   async function viewClaims(main, m, view) {
     let status = state.claimTab || 'pending'; let insurer = ''; let data = null;
-    main.innerHTML = `<div class="page-head"><div><h1>Insurance claims</h1><div class="muted">Amounts to be paid by insurance companies. Mark a claim <b>Cleared</b> when the insurer pays.</div></div></div>
+    main.innerHTML = `<div class="page-head"><div><h1>Insurance claims</h1><div class="muted">Amounts billed to insurance companies show as <b>Already billed</b> everywhere until you click <b>✓ Cleared</b> here when the insurer pays; then they show as <b>Already paid</b>.</div></div></div>
       <div class="tabs" id="cl-tabs"></div><div id="cl-body"></div>`;
-    const LABEL = { pending: 'Waiting to be cleared', cleared: 'Cleared', rejected: 'Rejected' };
+    const LABEL = { pending: 'Already billed', cleared: 'Already paid', rejected: 'Rejected' };
     const days = (d) => Math.max(0, Math.round((new Date(`${today()}T00:00`) - new Date(`${d}T00:00`)) / 864e5));
     async function load() {
       await getPaySettings();
@@ -2149,7 +2474,7 @@
           ${data.by_insurer.map((x) => `<button type="button" class="stat small-stat ins-filter${insurer === x.name ? ' on' : ''}" data-ins="${esc(x.name)}"><div class="v">${fmtMoney(x.cents)}</div><div class="l">${esc(x.name)}</div></button>`).join('')}</div>
         ${insurer ? `<p class="small">Showing ${esc(insurer)} only. <button class="link-btn" data-ins="">Show all insurers</button></p>` : ''}
         ${list.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th><th>Patient</th><th>Insurer</th><th class="hide-sm">For</th><th class="hide-sm">Claim no.</th><th class="num">Amount</th>
-          <th>${status === 'pending' ? 'Waiting' : status === 'cleared' ? 'Cleared' : 'Rejected'}</th>${status === 'pending' ? '<th></th>' : ''}</tr></thead><tbody>
+          <th>${status === 'pending' ? 'Billed for' : status === 'cleared' ? 'Paid on' : 'Rejected'}</th>${status === 'pending' ? '<th></th>' : ''}</tr></thead><tbody>
           ${list.map((c) => `<tr><td class="nowrap">${fmtDate(c.charged_on)}</td>
             <td><a href="#/patients/${c.patient_id}"><b>${esc(fullName(c))}</b></a> <span class="small muted nowrap">${esc(c.file_no)}</span>${c.insurance_number ? `<div class="small muted">Member ${esc(c.insurance_number)}</div>` : ''}</td>
             <td>${esc(c.insurer || 'Insurance')}</td><td class="hide-sm">${esc(c.description)}</td><td class="hide-sm small">${esc(c.claim_ref || '—')}</td>
@@ -2157,7 +2482,7 @@
             <td class="nowrap">${status === 'pending' ? `<span class="${days(c.charged_on) > 30 ? 'owe-text' : ''}">${days(c.charged_on)} day${days(c.charged_on) === 1 ? '' : 's'}</span>`
               : `${fmtDate(c.cleared_on)}${c.cleared_by_name ? ` <span class="small muted">· ${esc(c.cleared_by_name)}</span>` : ''}${c.claim_note ? `<div class="small muted">${esc(c.claim_note)}</div>` : ''}`}</td>
             ${status === 'pending' ? `<td class="nowrap"><button class="btn sm primary" data-clear="${c.id}">✓ Cleared</button> <button class="btn sm" data-reject="${c.id}">Rejected</button></td>` : ''}</tr>`).join('')}
-          </tbody></table></div>` : `<div class="empty">${status === 'pending' ? 'No claims are waiting. 🎉' : 'Nothing here yet.'}</div>`}</div>`;
+          </tbody></table></div>` : `<div class="empty">${status === 'pending' ? 'Nothing is waiting: every claim billed has been paid. 🎉' : 'Nothing here yet.'}</div>`}</div>`;
     }
     main.addEventListener('click', async (e) => {
       const t = e.target.closest('[data-tab]');
@@ -2406,13 +2731,13 @@
       <div class="card"><h2 style="margin-bottom:10px">What each role can do</h2><dl class="details">
         ${Object.entries(ROLE_INFO).map(([r, t]) => `<dt><span class="badge ${r}">${ROLE_LABEL[r]}</span></dt><dd>${esc(t)}</dd>`).join('')}</dl></div>`;
     let users = [];
-    const roleOpts = Object.entries(ROLE_LABEL);
+    const roleOpts = Object.entries(ROLE_LABEL).filter(([r]) => r !== 'paymaster');   // the payment master is built in
     async function load() {
       users = await api('GET', '/api/users');
       $('#urows', main).innerHTML = users.map((u) => `<tr><td><b>${esc(u.full_name)}</b>${u.id === state.user.id ? ' <span class="small muted">(you)</span>' : ''}</td>
         <td><span class="code">${esc(u.username)}</span></td><td><span class="badge ${u.role}">${ROLE_LABEL[u.role]}</span></td>
         <td>${u.active ? '<span class="badge done">Active</span>' : '<span class="badge cancelled">Deactivated</span>'}</td>
-        <td class="small">${fmtDateTime(u.last_login)}</td><td><button class="btn sm" data-uid="${u.id}">Edit</button></td></tr>`).join('');
+        <td class="small">${fmtDateTime(u.last_login)}</td><td>${u.role === 'paymaster' ? '<span class="small muted" title="Built in: fixed password, cannot be changed">🔒 Built in</span>' : `<button class="btn sm" data-uid="${u.id}">Edit</button>`}</td></tr>`).join('');
     }
     $('#u-add', main).onclick = () => openModal({
       title: 'Add staff member',
@@ -2474,12 +2799,12 @@
         <p class="small muted">Tip: on each computer, bookmark that address or drag it to the desktop as a shortcut. If it doesn't open, run
           <span class="code">Allow-Network-Access.bat</span> once on the server computer (see the guide).</p>
         <p class="small muted">Server computer: <b>${esc(info.hostname)}</b> · DentoSense ${esc(info.version)}</p></div>
-      <div class="card"><h2 style="margin-bottom:8px">My password</h2>
+      ${state.user.role === 'paymaster' ? '<div class="card"><h2 style="margin-bottom:8px">My password</h2><p class="small muted">This account has a fixed password: it cannot be changed here.</p></div>' : `<div class="card"><h2 style="margin-bottom:8px">My password</h2>
         <form id="pw" class="form-grid" style="grid-template-columns:1fr">
           ${fld('current_password', 'Current password', '', { type: 'password', req: true, auto: 'current-password' })}
           ${fld('new_password', 'New password (min. 6 characters)', '', { type: 'password', req: true, auto: 'new-password' })}
           ${fld('new_password2', 'Repeat new password', '', { type: 'password', req: true, auto: 'new-password' })}
-          <div style="display:flex;gap:8px;align-items:center"><span class="form-error"></span><button class="btn primary">Change password</button></div></form></div>
+          <div style="display:flex;gap:8px;align-items:center"><span class="form-error"></span><button class="btn primary">Change password</button></div></form></div>`}
       </div>
       ${can('backup.manage') ? `<div class="card"><div class="card-head"><h2>Backups</h2><div class="actions">
           <button class="btn primary" id="b-full">Create full backup now</button><a class="btn" href="/api/backups/download">Download database copy</a></div></div>
@@ -2492,7 +2817,7 @@
       if (c) { try { await navigator.clipboard.writeText(c.dataset.copy); toast('Copied.'); } catch { prompt('Copy this address:', c.dataset.copy); } }
     };
     const pw = $('#pw', main);
-    pw.onsubmit = async (e) => {
+    if (pw) pw.onsubmit = async (e) => {
       e.preventDefault();
       const d = formData(pw); const err = $('.form-error', pw); err.textContent = '';
       if (d.new_password !== d.new_password2) { err.textContent = 'New passwords do not match.'; return; }

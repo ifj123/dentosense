@@ -10,6 +10,9 @@ const assert = require('node:assert/strict');
 const PORT = 3999;
 const BASE = `http://127.0.0.1:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dentosense-test-'));
+// the payment master's fixed password, for the test server only (the real one is built into server.js as a hash)
+const PM_PASS = 'pm-test-pass';
+const PM_HASH = (() => { const c = require('node:crypto'); const salt = c.randomBytes(16); return `scrypt$${salt.toString('hex')}$${c.scryptSync(PM_PASS, salt, 64).toString('hex')}`; })();
 
 function client() {
   let cookie = '';
@@ -29,7 +32,7 @@ function client() {
 
 async function main() {
   const srv = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), DENTOSENSE_DATA: dataDir, NO_BROWSER: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PORT: String(PORT), DENTOSENSE_DATA: dataDir, NO_BROWSER: '1', DENTOSENSE_TEST_PAYMASTER_HASH: PM_HASH }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
   srv.stdout.on('data', (d) => { log += d; });
@@ -38,7 +41,7 @@ async function main() {
     for (let i = 0; i < 50 && !log.includes('is running'); i++) await new Promise((r) => setTimeout(r, 100));
     assert.ok(log.includes('is running'), `server did not start:\n${log}`);
 
-    const admin = client(); const sec = client(); const dent = client(); const dent2 = client(); const anon = client();
+    const admin = client(); const sec = client(); const dent = client(); const dent2 = client(); const anon = client(); const pm = client();
     let r = await anon('GET', '/api/setup');
     assert.equal(r.data.needsSetup, true);
     r = await anon('GET', '/api/patients');
@@ -60,6 +63,15 @@ async function main() {
     assert.equal((await sec('POST', '/api/login', { username: 'AMINA', password: 'pass123' })).status, 200);
     assert.equal((await dent('POST', '/api/login', { username: 'drjoe', password: 'pass123' })).status, 200);
     assert.equal((await dent2('POST', '/api/login', { username: 'drann', password: 'pass123' })).status, 200);
+    // the payment master: built in, fixed password, untouchable by the admin
+    r = await pm('POST', '/api/login', { username: 'paymaster', password: PM_PASS });
+    assert.equal(r.status, 200, JSON.stringify(r.data)); assert.equal(r.data.user.role, 'paymaster');
+    const pmId = r.data.user.id;
+    assert.equal((await admin('PUT', `/api/users/${pmId}`, { password: 'hacked1' })).status, 403, 'admin cannot reset its password');
+    assert.equal((await admin('PUT', `/api/users/${pmId}`, { active: false })).status, 403, 'nor deactivate it');
+    assert.equal((await admin('POST', '/api/users', { full_name: 'X', username: 'pm2', password: 'pass123', role: 'paymaster' })).status, 400, 'no second payment master');
+    assert.equal((await pm('POST', '/api/me/password', { current_password: PM_PASS, new_password: 'other12' })).status, 403, 'fixed password');
+    assert.equal((await admin('GET', '/api/users')).data.find((u) => u.id === pmId).password_hash, undefined, 'no password shown');
 
     // Dentist listens for live updates
     const events = [];
@@ -111,10 +123,15 @@ async function main() {
       x = (await sec('PUT', `/api/appointments/${bk.id}`, { insurance_limit: 'hidden' })).data;
       assert.equal(x.visit_limit_hidden, 1, 'limit can be marked hidden'); assert.equal(x.visit_limit_cents, null);
       assert.equal((await sec('GET', `/api/patients/${ip}`)).data.insurance_limit_cents, 4500000, 'hidden does not overwrite the last known limit');
+      x = (await sec('PUT', `/api/appointments/${bk.id}`, { insurance_limit: 'already_billed' })).data;
+      assert.equal(x.visit_limit_hidden, 2, 'limit can be marked already billed'); assert.equal(x.visit_limit_cents, null);
       x = (await sec('PUT', `/api/appointments/${bk.id}`, { insurance_limit: '41000' })).data;
       assert.equal(x.visit_limit_hidden, 0); assert.equal(x.visit_limit_cents, 4100000);
       x = await sec('POST', '/api/patients', { payer_type: 'insurance_treatment', first_name: 'Hid', last_name: 'Den', check_in: true, insurance_limit: 'hidden' });
       assert.equal((await sec('GET', `/api/appointments/${x.data.checked_in_appointment_id}/visit`)).data.appointment.visit_limit_hidden, 1, 'registration check-in: hidden');
+      assert.equal((await admin('DELETE', `/api/patients/${x.data.id}`)).status, 200);
+      x = await sec('POST', '/api/patients', { payer_type: 'insurance_treatment', first_name: 'Bil', last_name: 'Led', check_in: true, insurance_limit: 'already_billed' });
+      assert.equal((await sec('GET', `/api/appointments/${x.data.checked_in_appointment_id}/visit`)).data.appointment.visit_limit_hidden, 2, 'registration check-in: already billed');
       assert.equal((await admin('DELETE', `/api/patients/${x.data.id}`)).status, 200);
       assert.equal((await sec('POST', '/api/appointments', { patient_id: ip, start_at: '2099-05-02T09:00', status: 'waiting', override: true })).status, 428, 'walk-in check-in asks too');
       assert.equal((await sec('POST', '/api/appointments', { patient_id: ip, start_at: '2099-05-02T09:00', status: 'waiting', override: true, insurance_limit: '30000' })).data.visit_limit_cents, 3000000);
@@ -149,6 +166,9 @@ async function main() {
     assert.equal((await sec('POST', `/api/patients/${pid}/visits`, { visit_date: '2026-01-01' })).status, 403);
     assert.equal((await sec('GET', '/api/users')).status, 403);
     assert.equal((await sec('DELETE', `/api/patients/${pid}`)).status, 403);
+    { const tmp = (await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Del', last_name: 'Me' })).data;
+      assert.equal((await dent('DELETE', `/api/patients/${tmp.id}`)).status, 200, 'a dentist can delete a patient');
+      assert.equal((await sec('GET', `/api/patients/${tmp.id}`)).status, 404); }
     assert.equal((await dent('GET', '/api/audit')).status, 403);
 
     // Dentist moves patient to chair, writes a note
@@ -192,8 +212,26 @@ async function main() {
     assert.equal(r.status, 415, 'svg rejected');
     r = await dent('GET', `/api/images/${imgId}/file`);
     assert.equal(r.status, 200); assert.ok(Buffer.compare(r.data, png) === 0, 'image round-trips');
-    assert.equal((await sec('GET', `/api/images/${imgId}/file`)).status, 403, 'secretary cannot view images');
+    assert.equal((await sec('GET', `/api/images/${imgId}/file`)).status, 200, 'secretary can view images');
+    assert.equal((await sec('GET', `/api/patients/${pid}/images`)).status, 200, 'secretary can list images');
     assert.equal((await sec('DELETE', `/api/images/${imgId}`)).status, 403, 'secretary cannot delete images');
+    // Edited image: saved as a copy (original kept) or over the original; the file is revalidated by ETag
+    const etag = (await dent('GET', `/api/images/${imgId}/file`)).headers.get('etag');
+    assert.ok(etag, 'image has an ETag');
+    assert.equal((await dent('GET', `/api/images/${imgId}/file`, undefined, { 'If-None-Match': etag })).status, 304, 'unchanged image not sent again');
+    const png2 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64');
+    assert.equal((await sec('POST', `/api/images/${imgId}/edited`, png2, { 'Content-Type': 'image/png' })).status, 403, 'secretary cannot edit images');
+    r = await dent('POST', `/api/images/${imgId}/edited`, png2, { 'Content-Type': 'image/png', 'X-Mode': 'copy' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.notEqual(r.data.id, imgId); assert.equal(r.data.category, 'Intraoral photo'); assert.equal(r.data.tooth, '36');
+    assert.equal(r.data.original_name, 'photo 1 (edited).png');
+    assert.ok(Buffer.compare((await dent('GET', `/api/images/${imgId}/file`)).data, png) === 0, 'copy keeps the original');
+    assert.equal((await dent('DELETE', `/api/images/${r.data.id}`)).status, 200);
+    r = await dent('POST', `/api/images/${imgId}/edited`, png2, { 'Content-Type': 'image/png', 'X-Mode': 'replace' });
+    assert.equal(r.status, 200); assert.equal(r.data.id, imgId);
+    r = await dent('GET', `/api/images/${imgId}/file`, undefined, { 'If-None-Match': etag });
+    assert.equal(r.status, 200, 'replaced image is sent again'); assert.ok(Buffer.compare(r.data, png2) === 0, 'original replaced');
+    assert.equal((await dent('POST', `/api/images/${imgId}/edited`, Buffer.from('%PDF-1.4'), { 'Content-Type': 'application/pdf' })).status, 415, 'edited image must be a picture');
 
     // Old records archive: only admin uploads; dentist may view; secretary may not see it at all.
     // A record is linked to a registered patient, or carries just the name written on it.
@@ -241,6 +279,13 @@ async function main() {
     assert.equal((await sec('POST', '/api/payments', { ...pay, amount: '-5' })).status, 400, 'negative amount rejected');
     assert.equal((await sec('POST', '/api/payments', { ...pay, amount: 'abc' })).status, 400);
     assert.equal((await sec('POST', '/api/payments', { ...pay, method_id: null })).status, 400, 'option required');
+    // 0 = nothing paid: allowed, but only with a reason, which goes at the front of the note
+    assert.equal((await sec('POST', '/api/payments', { ...pay, amount: '0' })).status, 400, 'zero needs a reason');
+    r = await sec('POST', '/api/payments', { ...pay, amount: '0.00', zero_reason: 'Will pay next visit' });
+    assert.equal(r.status, 200, JSON.stringify(r.data)); assert.equal(r.data.amount_cents, 0);
+    assert.equal(r.data.description, 'Nothing paid: Will pay next visit (for Filling 36)');
+    assert.equal((await pm('PUT', `/api/payments/${r.data.id}`, { ...pay, amount: '0', description: r.data.description })).status, 200, 'a zero payment can be corrected without a new reason');
+    assert.equal((await pm('DELETE', `/api/payments/${r.data.id}`)).status, 200);
     assert.equal((await dent('POST', '/api/payments', pay)).status, 403, 'dentist cannot record payments');
     assert.equal((await dent('GET', `/api/payments?patient_id=${pid}`)).status, 200, 'dentist can view payments');
     assert.equal((await sec('PUT', `/api/payments/${payId}`, pay)).status, 403, 'secretary cannot correct a payment');
@@ -266,9 +311,13 @@ async function main() {
     const unused = (await admin('POST', '/api/payment-methods', { name: 'Voucher' })).data.id;
     assert.equal((await admin('DELETE', `/api/payment-methods/${unused}`)).status, 200, 'unused option can be deleted');
 
-    r = await admin('PUT', `/api/payments/${payId}`, { ...pay, amount: '1600' });
-    assert.equal(r.data.amount_cents, 160000, 'admin corrects a payment');
-    assert.equal((await admin('DELETE', `/api/payments/${payId}`)).status, 200);
+    r = await pm('PUT', `/api/payments/${payId}`, { ...pay, amount: '1600' });
+    assert.equal(r.data.amount_cents, 160000, 'the payment master corrects a payment');
+    assert.equal((await admin('PUT', `/api/payments/${payId}`, { ...pay, amount: '1700' })).status, 403, 'the admin no longer corrects payments');
+    assert.equal((await admin('DELETE', `/api/payments/${payId}`)).status, 403, 'nor deletes them');
+    { const added = await pm('POST', '/api/payments', { ...pay, amount: '250' }); assert.equal(added.status, 200, 'the payment master adds payments');
+      assert.equal((await pm('DELETE', `/api/payments/${added.data.id}`)).status, 200, 'and removes them'); }
+    assert.equal((await pm('DELETE', `/api/payments/${payId}`)).status, 200);
 
     // Walk-in visit screen: register + check in -> one visit holding notes, payment and photos
     r = await sec('POST', '/api/patients', { payer_type: 'cash', first_name: 'Walk', last_name: 'In', check_in: true, check_in_reason: 'Broken tooth' });
@@ -295,6 +344,13 @@ async function main() {
     assert.deepEqual([r.data.treatment_info.billing, r.data.treatment_info.medicine], ['Consultation; Composite build-up 11', 'Ibuprofen 400mg'], 'the desk sees what to charge and the medicine');
     assert.equal(r.data.treatment_info.treatment, 'Composite 11', 'the desk sees the treatment done');
     assert.equal(r.data.treatment_info.investigations, undefined);
+    assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { notes: 'Review in 2 weeks, RCT 11' })).status, 200);
+    assert.equal((await sec('GET', `/api/appointments/${wappt}/visit`)).data.treatment_info.next, 'Review in 2 weeks, RCT 11', 'the desk sees the next appointment note');
+    { const vid = (await sec('GET', `/api/appointments/${wappt}/visit`)).data.visit_id; assert.ok(vid, 'the desk gets the visit id');
+      const rep = await sec('GET', `/api/visits/${vid}/report`);
+      assert.equal(rep.status, 200, 'the secretary can print the visit report'); assert.equal(rep.data.investigations, 'Periapical X-ray 11'); assert.equal(rep.data.notes, 'Review in 2 weeks, RCT 11');
+      assert.equal(rep.data.billing, undefined, 'no billing in the report');
+      assert.equal((await dent('GET', `/api/visits/${vid}/report`)).status, 200); }
     assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].investigations, 'Periapical X-ray 11', 'investigations stored on the visit');
     assert.equal((await dent('PUT', `/api/appointments/${wappt}/visit`, { examination: 'Fractured 11, mobile' })).status, 200);
     assert.equal((await dent('GET', `/api/patients/${wpid}/visits`)).data[0].examination, 'Fractured 11, mobile', 'examination stored on the visit');
@@ -383,6 +439,21 @@ async function main() {
       assert.equal(r.status, 200, 'desk sends the patient back'); assert.equal(r.data.status, 'waiting');
       assert.equal(r.data.approval_status, 'approved'); assert.equal(r.data.approval_reply, 'APP-77'); assert.equal(r.data.approval_request, 'urgent'); assert.equal(r.data.approval_plan, 'RCT 36 + crown');
       assert.equal((await dent('PUT', `/api/appointments/${ia}`, { status: 'in_chair' })).data.status, 'in_chair', 'dentist calls them in again');
+      // approval another day: the desk requests it and may end the visit; insurer names ignore capitals
+      { const lp = (await sec('POST', '/api/patients', { payer_type: 'insurance_treatment', first_name: 'Lat', last_name: 'Er', insurance_provider: '  sha ', check_in: true, insurance_limit: '1000' })).data;
+        assert.equal(lp.insurance_provider, 'SHA', 'insurer typed in small letters takes the known spelling');
+        assert.equal((await sec('PUT', `/api/patients/${lp.id}`, { ...lp, insurance_provider: 'Sha' })).data.insurance_provider, 'SHA', 'also when editing');
+        assert.deepEqual((await sec('GET', '/api/insurers')).data.filter((n) => n.toLowerCase() === 'sha'), ['SHA'], 'one entry per insurer');
+        const la = lp.checked_in_appointment_id;
+        await dent('PUT', `/api/appointments/${la}`, { status: 'in_chair' });
+        await dent('PUT', `/api/appointments/${la}/visit`, { treatment_plan: 'Crown 11', billing: 'Crown 11' });
+        r = await dent('PUT', `/api/appointments/${la}`, { status: 'approval', approval_mode: 'later' });
+        assert.equal(r.data.approval_mode, 'later'); assert.equal(r.data.status, 'approval');
+        assert.equal((await dent('PUT', `/api/appointments/${la}`, { status: 'done' })).status, 403, 'the dentist does not end it');
+        r = await sec('PUT', `/api/appointments/${la}`, { status: 'done', approval_reply: 'Requested from SHA, call Monday' });
+        assert.equal(r.status, 200, JSON.stringify(r.data)); assert.equal(r.data.status, 'done', 'the desk ends the visit');
+        assert.equal(r.data.approval_status, 'later'); assert.equal(r.data.approval_reply, 'Requested from SHA, call Monday');
+        assert.equal((await admin('DELETE', `/api/patients/${lp.id}`)).status, 200); }
       assert.equal((await dent('PUT', `/api/appointments/${ap}`, { status: 'approval', approval_request: 'x' })).status, 400, 'cash patients are not sent for approval');
       // reminders: the dentist sets one during the visit; everyone sees them; the desk marks them done
       const tom = new Date(Date.now() + 864e5); const ymd = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
@@ -439,10 +510,10 @@ async function main() {
       const bd = (id) => r.by_dentist.find((d) => d.id === id);
       assert.ok(bd(joe) && bd(ann).cents === 30000 && bd(null).name === 'No dentist', 'totals per dentist');
       assert.equal(r.by_dentist.reduce((t, d) => t + d.cents, 0), r.total_cents, 'dentist totals add up');
-      assert.equal((await admin('PUT', `/api/payments/${toAnn.id}`, { amount: '300', method_id: cash2, paid_on: '2026-12-14', dentist_id: joe })).data.paid_dentist_id, joe, 'admin can move a payment to another dentist');
+      assert.equal((await pm('PUT', `/api/payments/${toAnn.id}`, { amount: '300', method_id: cash2, paid_on: '2026-12-14', dentist_id: joe })).data.paid_dentist_id, joe, 'admin can move a payment to another dentist');
       const vp = ys.find((y) => y.visit_id);
-      assert.equal((await admin('PUT', `/api/payments/${vp.id}`, { amount: (vp.amount_cents / 100).toFixed(2), method_id: cash2, paid_on: vp.paid_on, dentist_id: ann })).data.paid_dentist_id, joe, 'a visit payment stays with the visit dentist');
-      await admin('DELETE', `/api/payments/${toAnn.id}`); await admin('DELETE', `/api/payments/${none.id}`);
+      assert.equal((await pm('PUT', `/api/payments/${vp.id}`, { amount: (vp.amount_cents / 100).toFixed(2), method_id: cash2, paid_on: vp.paid_on, dentist_id: ann })).data.paid_dentist_id, joe, 'a visit payment stays with the visit dentist');
+      await pm('DELETE', `/api/payments/${toAnn.id}`); await pm('DELETE', `/api/payments/${none.id}`);
     }
     r = await dent('GET', `/api/patients/${wpid}/timeline`);
     assert.equal(r.status, 200);
@@ -454,7 +525,7 @@ async function main() {
     assert.equal(r.data.total_paid_cents, 250000);
     r = await sec('GET', `/api/patients/${wpid}/timeline`);
     const sv = r.data.entries.find((e) => e.visit);
-    assert.equal(sv.visit.diagnosis, undefined, 'secretary timeline hides clinical notes'); assert.equal(sv.visit.payments.length, 1);
+    assert.equal(sv.visit.diagnosis, undefined, 'secretary timeline hides clinical notes'); assert.equal(sv.visit.notes, 'Review in 2 weeks, RCT 11', 'but shows the next appointment note'); assert.equal(sv.visit.payments.length, 1);
 
     // Treatment costs: only dentist/admin set them; payments in parts leave a balance
     assert.equal((await sec('POST', '/api/charges', { patient_id: wpid, amount: '5000', description: 'Crown' })).status, 403, 'secretary cannot set costs');
