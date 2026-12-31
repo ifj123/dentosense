@@ -922,14 +922,48 @@
     dz.addEventListener('dragleave', () => dz.classList.remove('over'));
     dz.addEventListener('drop', (e) => { e.preventDefault(); dz.classList.remove('over'); pass(e.dataTransfer.files); });
   }
+  // Phone and tablet photos are huge (12-50 megapixels): they upload slowly and fill a tablet's memory, so the browser
+  // reloads when the camera opens again. Photos are shrunk on the device to at most 2400 px (plenty for clinical
+  // photos) and saved as JPG; this also turns iPhone HEIC photos into JPG. X-rays, scans and PDFs are kept as they are.
+  const PHOTO_MAX = 2400;
+  async function shrinkPhoto(file, category) {
+    if (/x-?ray|opg|cbct|ceph|scan|document|form/i.test(category || '')) return file;
+    if (file.type === 'application/pdf' || file.type === 'image/gif' || (file.type && !file.type.startsWith('image/'))) return file;
+    const known = ['image/jpeg', 'image/png', 'image/webp'].includes(file.type);
+    let src = null, url = null;
+    try {
+      if (window.createImageBitmap) src = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch { src = null; }
+    try {
+      if (!src) {
+        url = URL.createObjectURL(file);
+        src = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+      }
+      const w = src.width || src.naturalWidth, h = src.height || src.naturalHeight;
+      if (known && Math.max(w, h) <= PHOTO_MAX && file.size < 1.5 * 1024 * 1024) return file;   // already small
+      const k = Math.min(1, PHOTO_MAX / Math.max(w, h));
+      const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+      const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(src, 0, 0, c.width, c.height);
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.88));
+      c.width = c.height = 0;   // give the memory back straight away
+      if (!blob || (known && blob.size >= file.size)) return file;
+      return new File([blob], `${(file.name || 'photo').replace(/\.[a-z0-9]{2,5}$/i, '')}.jpg`, { type: 'image/jpeg' });
+    } catch { return file; }   // could not read it here: send it as it is and let the server decide
+    finally { if (src && src.close) src.close(); if (url) URL.revokeObjectURL(url); }
+  }
   // Uploads files one after another with a progress bar. headersFor(i, n) gives each file's details.
   async function uploadMany(files, url, headersFor, status) {
     let ok = 0;
     for (let i = 0; i < files.length; i++) {
-      const f = files[i];
+      let f = files[i];
+      const hdrs = headersFor(i, files.length);
+      if (/\/images$/.test(url)) {
+        status.innerHTML = `<div class="small" style="margin-top:10px">Preparing ${i + 1} of ${files.length}: ${esc(f.name)}…</div>`;
+        f = await shrinkPhoto(f, hdrs['X-Category']);
+      }
       status.innerHTML = `<div class="small" style="margin-top:10px">Uploading ${i + 1} of ${files.length}: ${esc(f.name)} (${fmtSize(f.size)})</div><div class="progress"><div></div></div>`;
       const bar = $('.progress > div', status);
-      try { await uploadFile(url, f, headersFor(i, files.length), (r) => { bar.style.width = `${Math.round(r * 100)}%`; }); ok++; }
+      try { await uploadFile(url, f, hdrs, (r) => { bar.style.width = `${Math.round(r * 100)}%`; }); ok++; }
       catch (x) { toast(`${f.name}: ${x.message}`, 'error'); }
     }
     status.innerHTML = '';
@@ -1941,7 +1975,7 @@
             <select name="u-cat" style="width:auto" title="Type of image">${IMAGE_CATEGORIES.map((c) => `<option ${c === 'Intraoral photo' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
             <input type="file" id="f-take" accept="image/*" capture="environment" hidden><input type="file" id="f-choose" accept="image/*,application/pdf" multiple hidden>
             <div id="u-status"></div></div>`}
-          <div class="visit-photos" id="v-photos">${d.images.map((img, i) => `<div class="mini-thumb" data-idx="${i}">${img.mime === 'application/pdf' ? 'PDF' : `<img src="/api/images/${img.id}/file" alt="">`}</div>`).join('')
+          <div class="visit-photos" id="v-photos">${d.images.map((img, i) => `<div class="mini-thumb" data-idx="${i}">${img.mime === 'application/pdf' ? 'PDF' : `<img loading="lazy" decoding="async" src="/api/images/${img.id}/file" alt="">`}</div>`).join('')
             || '<span class="small muted">No photos for this visit.</span>'}</div></div>`;
       }
       el.innerHTML = html;
